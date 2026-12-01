@@ -159,62 +159,83 @@ fn is_blank(c: char) -> bool {
 }
 
 fn split_plain_at(message: &str, limit: usize, max_chunks: usize) -> Result<Vec<String>, TgsError> {
-    // Newline preferences can spend the chunk budget early. If that happens,
-    // retry with the furthest safe boundaries before rejecting a feasible input.
-    split_plain(message, limit, max_chunks, true)
-        .or_else(|_| split_plain(message, limit, max_chunks, false))
+    if let Some(chunks) = split_at_newlines(message, limit, max_chunks) {
+        return Ok(chunks);
+    }
+    shortest_partition(message, limit, max_chunks)
 }
 
-fn split_plain(
-    mut message: &str,
-    limit: usize,
-    max_chunks: usize,
-    prefer_newlines: bool,
-) -> Result<Vec<String>, TgsError> {
+// Prefer the last newline in each window when that partition is feasible.
+fn split_at_newlines(mut text: &str, limit: usize, cap: usize) -> Option<Vec<String>> {
     let mut result = Vec::new();
-    while !message.is_empty() {
-        if result.len() == max_chunks {
+    while !text.is_empty() {
+        let end = match text.char_indices().nth(limit) {
+            Some((upper, _)) => text[..upper].rfind('\n').map_or(upper, |i| i + 1),
+            None => text.len(),
+        };
+        let (chunk, rest) = text.split_at(end);
+        if result.len() == cap || chunk.chars().all(is_blank) {
+            return None;
+        }
+        result.push(chunk.to_owned());
+        text = rest;
+    }
+    Some(result)
+}
+
+// Breadth-first search over character boundaries. From each reachable start,
+// inspect only *new* ends in its window. Earlier starts reach those ends in
+// fewer or equal chunks. An end skipped for being blank cannot become valid
+// from a later start. Each character is therefore examined only once here.
+fn shortest_partition(text: &str, limit: usize, cap: usize) -> Result<Vec<String>, TgsError> {
+    let mut chars = text.chars().peekable();
+    // At each boundary store the length of its last chunk (at most 4096).
+    // Zero denotes an unreachable boundary, except for the initial boundary.
+    let mut lengths = vec![0_u16];
+    let mut last_visible_end = 0;
+    let mut start = 0;
+    while start < lengths.len() && chars.peek().is_some() {
+        if start == 0 || lengths[start] != 0 {
+            while lengths.len() - start <= limit {
+                let Some(c) = chars.next() else { break };
+                let end = lengths.len();
+                if !is_blank(c) {
+                    last_visible_end = end;
+                }
+                lengths.push(if last_visible_end > start {
+                    (end - start) as u16
+                } else {
+                    0
+                });
+            }
+        }
+        start += 1;
+    }
+    if chars.peek().is_some() || lengths.last() == Some(&0) {
+        return Err(TgsError::usage(
+            "message would contain a whitespace-only or invisible chunk; remove excess whitespace before sending",
+        ));
+    }
+
+    let mut result = Vec::new();
+    let mut position = lengths.len() - 1;
+    let mut bytes_end = text.len();
+    let mut reverse = text.char_indices().rev();
+    while position > 0 {
+        if result.len() == cap {
             return Err(TgsError::usage(format!(
-                "message exceeds --max-chunks {max_chunks}"
+                "message exceeds --max-chunks {cap}"
             )));
         }
-        let upper = message
-            .char_indices()
-            .nth(limit)
-            .map_or(message.len(), |(index, _)| index);
-        let mut end = upper;
-        if upper < message.len() {
-            if prefer_newlines {
-                end = message[..upper]
-                    .rfind('\n')
-                    .map_or(upper, |index| index + 1);
-            }
-            // A preferred newline must not create a blank chunk or strand a
-            // run of whitespace at the start of the next chunk.
-            if message[..end].chars().all(is_blank)
-                || message[end..].chars().take(limit).all(is_blank)
-            {
-                end = upper;
-            }
-            // Reserve the last text character for the next chunk if it would
-            // otherwise start with a full blank window. This also handles long
-            // blank runs followed by more text, not just short trailing runs.
-            if message[end..].chars().take(limit).all(is_blank)
-                && let Some((last_text, _)) = message[..end]
-                    .char_indices()
-                    .rfind(|(_, character)| !is_blank(*character))
-            {
-                end = last_text;
-            }
-        }
-        if message[..end].chars().all(is_blank) {
-            return Err(TgsError::usage(
-                "message would contain a whitespace-only or invisible chunk; remove excess whitespace before sending",
-            ));
-        }
-        result.push(message[..end].to_owned());
-        message = &message[end..];
+        let length = usize::from(lengths[position]);
+        let (bytes_start, _) = reverse
+            .nth(length - 1)
+            .ok_or_else(|| TgsError::usage("cannot locate message chunk boundary"))?;
+        result.push(text[bytes_start..bytes_end].to_owned());
+        position -= length;
+        bytes_end = bytes_start;
     }
+    result.reverse();
     Ok(result)
 }
 
@@ -318,6 +339,21 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_across_two_boundaries_allows_a_three_part_message() {
+        let limit = TELEGRAM_TEXT_LIMIT;
+        let message = format!("{}{}b ", "é".repeat(limit), " ".repeat(limit - 1));
+        let chunks = prepare_message(&message, ParseMode::Plain, 3).expect("feasible partition");
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.concat(), message);
+        assert!(
+            chunks
+                .iter()
+                .all(|s| !s.trim().is_empty() && s.chars().count() <= limit)
+        );
+        assert!(prepare_message(&message, ParseMode::Plain, 2).is_err());
+    }
+
+    #[test]
     fn small_exhaustive_splits_accept_every_feasible_chunk_budget() {
         let alphabet = ['a', ' ', '\n', '😀'];
         for mut code in 0..4096 {
@@ -328,31 +364,35 @@ mod tests {
                     c
                 })
                 .collect();
-            let message: String = chars.iter().collect();
-            for limit in 1..=5 {
-                // Independent exhaustive partition oracle for this short input.
-                let mut minimum = vec![usize::MAX; chars.len() + 1];
-                minimum[chars.len()] = 0;
-                for start in (0..chars.len()).rev() {
-                    for end in start + 1..=(start + limit).min(chars.len()) {
-                        if chars[start..end].iter().any(|c| !c.is_whitespace()) {
-                            minimum[start] = minimum[start].min(minimum[end].saturating_add(1));
+            for size in 1..=chars.len() {
+                let chars = &chars[..size];
+                let message: String = chars.iter().collect();
+                for limit in 1..=5 {
+                    // Independent exhaustive partition oracle for this short input.
+                    let mut minimum = vec![usize::MAX; chars.len() + 1];
+                    minimum[chars.len()] = 0;
+                    for start in (0..chars.len()).rev() {
+                        for end in start + 1..=(start + limit).min(chars.len()) {
+                            if chars[start..end].iter().any(|c| !c.is_whitespace()) {
+                                minimum[start] = minimum[start].min(minimum[end].saturating_add(1));
+                            }
                         }
                     }
-                }
-                for cap in 1..=6 {
-                    let result = split_plain_at(&message, limit, cap);
-                    assert_eq!(
-                        result.is_ok(),
-                        minimum[0] <= cap,
-                        "input {message:?}, limit {limit}, cap {cap}"
-                    );
-                    if let Ok(chunks) = result {
-                        assert_eq!(chunks.concat(), message);
-                        assert!(chunks.len() <= cap);
-                        assert!(chunks.iter().all(
-                            |chunk| chunk.chars().count() <= limit && !chunk.trim().is_empty()
-                        ));
+                    for cap in 1..=6 {
+                        let result = split_plain_at(&message, limit, cap);
+                        assert_eq!(
+                            result.is_ok(),
+                            minimum[0] <= cap,
+                            "input {message:?}, limit {limit}, cap {cap}"
+                        );
+                        if let Ok(chunks) = result {
+                            assert_eq!(chunks.concat(), message);
+                            assert!(chunks.len() <= cap);
+                            assert!(
+                                chunks.iter().all(|chunk| chunk.chars().count() <= limit
+                                    && !chunk.trim().is_empty())
+                            );
+                        }
                     }
                 }
             }
