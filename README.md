@@ -22,6 +22,18 @@ Look for the message in Telegram. Add `--verbose` for a receipt in the terminal.
 
 *This recording uses a sample chat and a local stand-in for Telegram.*
 
+## Try the desktop app
+
+Run the optional app from a checkout with the project’s Rust toolchain installed. On Linux, use a graphical session with OpenGL and either Wayland or X11.
+
+```sh
+cargo run --locked -p tgs-desktop
+```
+
+Choose **Connect a bot** to create a profile. Paste the token from BotFather and choose a private chat, group, or known destination. For pairing, open the link in Telegram, press **Start**, then choose **Check for chat** in the app. Review the destination and choose **Save profile**.
+
+On **Send**, check the displayed chat, write a message, and choose **Send message**. After setup the editor offers a test message you can edit or send. Both interfaces use the same local configuration. The active CLI profile and any environment overrides apply to the desktop app when launched with the same environment. Plain `cargo build --locked` builds the CLI on its own.
+
 ## Put it to work
 
 ### Get a Telegram alert when a nightly backup fails

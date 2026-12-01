@@ -440,6 +440,17 @@ pub fn set_profile(
     config.save_if_unchanged(path, &initial)
 }
 
+/// Lists saved profiles visible to this environment. An environment-only
+/// installation can send without a platform configuration directory.
+pub fn profiles_for_environment(
+    environment: &Environment,
+) -> Result<Vec<(String, bool)>, TgsError> {
+    match config_location(None, environment)? {
+        Some((path, _)) => list_profiles(&path),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Lists configured profiles in deterministic name order.
 pub fn list_profiles(path: &Path) -> Result<Vec<(String, bool)>, TgsError> {
     let config = Config::load_optional(path)?;

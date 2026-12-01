@@ -12,6 +12,7 @@ pub mod cli;
 pub mod config;
 /// Stable error categories and failure reports.
 pub mod error;
+pub mod guided;
 mod help;
 /// Bounded message, token, and configuration input.
 pub mod input;
@@ -154,7 +155,7 @@ pub fn send_message_with_base(
     let credentials = resolve_credentials(args, environment)?;
     let label = resolve_label(args, environment)?;
     let client = TelegramClient::new(api_base, args.timeout)?;
-    deliver_message(args, message, &credentials, label, &client)
+    deliver_message(args, message, &credentials, label.as_ref(), &client)
 }
 
 // The menu keeps this snapshot from the destination preview through delivery.
@@ -162,7 +163,7 @@ fn deliver_message(
     args: &SendArgs,
     message: &str,
     credentials: &Credentials,
-    label: Option<MessageLabel>,
+    label: Option<&MessageLabel>,
     client: &TelegramClient,
 ) -> Result<SuccessReport, TgsError> {
     let chunks = match label {
