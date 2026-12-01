@@ -82,7 +82,10 @@ impl Config {
 
     /// Loads and validates an existing configuration file.
     pub fn load(path: &Path) -> Result<Self, TgsError> {
-        validate_storage_path(path)?;
+        Self::read_file(&storage_target(path)?)
+    }
+
+    fn read_file(path: &Path) -> Result<Self, TgsError> {
         let file = File::open(path).map_err(|_| {
             TgsError::config("cannot read configuration; check its path and permissions")
         })?;
@@ -105,9 +108,9 @@ impl Config {
 
     /// Loads a configuration or returns an empty schema-v1 value when absent.
     pub fn load_optional(path: &Path) -> Result<Self, TgsError> {
-        validate_storage_path(path)?;
+        let path = storage_target(path)?;
         match path.try_exists() {
-            Ok(true) => Self::load(path),
+            Ok(true) => Self::read_file(&path),
             Ok(false) => Ok(Self::default()),
             Err(error) => Err(TgsError::config(format!(
                 "cannot access configuration ({}); check its path and permissions",
@@ -130,7 +133,8 @@ impl Config {
 
     fn save_checked(&self, path: &Path, initial: Option<&Self>) -> Result<(), TgsError> {
         self.validate_contents()?;
-        validate_storage_path(path)?;
+        let target = storage_target(path)?;
+        let path = target.as_path();
         let serialized = serde_json::to_vec_pretty(self)
             .map_err(|_| TgsError::config("cannot encode configuration"))?;
         if serialized.len() >= crate::input::MAX_CONFIG_BYTES {
@@ -219,6 +223,30 @@ impl Config {
             }
         }
         Ok(())
+    }
+}
+
+// A rename must replace the same file the reader opened. Resolve a leaf
+// symlink before choosing the lock and temporary-file directory. A dangling
+// link has no existing target to replace safely.
+fn storage_target(path: &Path) -> Result<PathBuf, TgsError> {
+    validate_storage_path(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            let target = fs::canonicalize(path).map_err(|_| {
+                TgsError::config(
+                    "cannot resolve configuration symlink; check its target and permissions",
+                )
+            })?;
+            validate_storage_path(&target)?;
+            Ok(target)
+        }
+        Ok(_) => Ok(path.to_owned()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_owned()),
+        Err(error) => Err(TgsError::config(format!(
+            "cannot access configuration ({}); check its path and permissions",
+            error.kind()
+        ))),
     }
 }
 
@@ -635,6 +663,44 @@ mod tests {
         assert!(destination.is_dir());
         assert_eq!(fs::read_dir(&directory).expect("entries").count(), 2);
         fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_configuration_is_updated_under_the_target_lock() {
+        use std::os::unix::fs::symlink;
+        let dir = test_path("linked");
+        let target = dir.join("shared").join("profiles.json");
+        init_profile(&target, "first").expect("first profile");
+        let alias = dir.join("alias.json");
+        symlink("shared/profiles.json", &alias).expect("relative link");
+        let lock = lock_directory(target.parent().expect("directory")).expect("target lock");
+        assert!(
+            init_profile(&alias, "second")
+                .expect_err("same lock")
+                .message()
+                .contains("busy")
+        );
+        drop(lock);
+        init_profile(&alias, "second").expect("save via link");
+        assert!(alias.is_symlink());
+        assert_eq!(
+            Config::load(&alias).expect("alias"),
+            Config::load(&target).expect("target")
+        );
+        assert!(
+            Config::load(&target)
+                .expect("target")
+                .profiles
+                .contains_key("second")
+        );
+        assert!(!dir.join(LOCK_FILE_NAME).exists());
+        let dangling = dir.join("dangling");
+        symlink("missing.json", &dangling).expect("link");
+        assert!(Config::load_optional(&dangling).is_err());
+        assert!(Config::default().save(&dangling).is_err());
+        assert!(dangling.is_symlink());
+        fs::remove_dir_all(dir).expect("cleanup");
     }
 
     #[test]
