@@ -1492,6 +1492,47 @@ fn desktop_setup_checks_the_destination_and_shares_the_saved_profile_with_the_cl
 }
 
 #[test]
+fn desktop_setup_test_keeps_verified_credentials_and_chat_until_explicit_send() {
+    use tgs_cli::{
+        setup::{DestinationChoice, NewProfile},
+        telegram::TelegramClient,
+    };
+    let directory = Directory::new();
+    let path = directory.config();
+    let env = environment(
+        &path,
+        &[("TGS_TOKEN", "invalid-override"), ("TGS_CHAT_ID", "8")],
+    );
+    let server = support::server(vec![
+        ("200 OK", IDENTITY),
+        ("200 OK", CHAT),
+        ("200 OK", SENT),
+    ]);
+    let client = TelegramClient::new(&server.base, 10).expect("fixture client");
+    let setup = NewProfile::begin(
+        &env,
+        "home".into(),
+        TOKEN.into(),
+        DestinationChoice::Chat("7"),
+        &client,
+    )
+    .expect("setup");
+    let test = setup.save_for_test().expect("save");
+    assert_eq!(
+        server.methods.lock().expect("methods").as_slice(),
+        ["getMe", "getChat"]
+    );
+    tgs_cli::config::set_profile(&path, "home", Some("9"), None).expect("concurrent edit");
+    assert_eq!(test.chat().id, 7);
+    let receipt = test.send(&client).expect("explicit test");
+    assert_eq!(receipt.destination, "7");
+    let requests = server.bodies.lock().expect("requests");
+    let body: serde_json::Value = serde_json::from_str(&requests[2]).expect("test request");
+    assert_eq!(body["chat_id"], "7");
+    assert_eq!(body["text"], "tgs is ready to send notifications.");
+}
+
+#[test]
 fn formatted_single_request_accepts_expanded_source_from_a_file() {
     let directory = Directory::new();
     let env = environment(

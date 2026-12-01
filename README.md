@@ -30,9 +30,9 @@ Run the optional app from a checkout with the project’s Rust toolchain install
 cargo run --locked -p tgs-desktop
 ```
 
-Choose **Connect a bot** to create a profile. Paste the token from BotFather and choose a private chat, group, or known destination. For pairing, open the link in Telegram, press **Start**, then choose **Check for chat** in the app. Review the destination and choose **Save profile**.
+Choose **Bot setup**, paste the token from BotFather, and choose a private chat, group, or known destination. For pairing, open the link in Telegram, press **Start**, then choose **Check for chat** in the app. Review the destination and choose **Save profile**. Choose **Send test message** to send one notification through the confirmed bot to the displayed chat, or **Continue to messages** to skip the test.
 
-On **Send**, check the displayed chat, write a message, and choose **Send message**. After setup the editor offers a test message you can edit or send. Both interfaces use the same local configuration. The active CLI profile and any environment overrides apply to the desktop app when launched with the same environment. Plain `cargo build --locked` builds the CLI on its own.
+On **Send**, check the displayed chat, write a message, and choose **Send message**. After delivery, starting another draft checks the destination again. Both interfaces share the same profiles. Environment overrides apply to ordinary sends in both interfaces. Plain `cargo build --locked` builds the CLI on its own.
 
 ## Put it to work
 

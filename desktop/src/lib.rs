@@ -9,7 +9,7 @@ use tgs_cli::{
     error::TgsError,
     guided::{GuidedSender, Preview},
     output::SuccessReport,
-    setup::{DestinationChoice, NewProfile},
+    setup::{DestinationChoice, NewProfile, SetupTest},
     telegram::{API_BASE, TelegramClient},
 };
 
@@ -57,9 +57,18 @@ struct SetupForm {
     chat: String,
 }
 
+// A receipt ends the credential snapshot. Wait until there is another draft
+// before resolving the next destination, which may have changed in the CLI.
+enum DraftDestination {
+    NextDraft,
+    Unavailable,
+    Ready(Arc<GuidedSender>),
+}
+
 enum Event {
     Preview(Preview),
     Sent(SuccessReport),
+    Tested(SuccessReport),
     Setup(Box<NewProfile>, Option<TgsError>),
 }
 
@@ -93,10 +102,11 @@ struct Desktop {
     page: Page,
     profiles: Vec<(String, bool)>,
     selected: Option<String>,
-    sender: Option<Arc<GuidedSender>>,
+    destination: DraftDestination,
     message: String,
     form: SetupForm,
     setup: Option<Box<NewProfile>>,
+    saved: Option<Arc<SetupTest>>,
     job: Option<Job>,
     notice: String,
 }
@@ -109,10 +119,11 @@ impl Desktop {
             page: Page::Send,
             profiles: Vec::new(),
             selected: None,
-            sender: None,
+            destination: DraftDestination::Unavailable,
             message: String::new(),
             form: SetupForm::default(),
             setup: None,
+            saved: None,
             job: None,
             notice: String::new(),
         };
@@ -121,7 +132,7 @@ impl Desktop {
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
-        self.sender = None;
+        self.destination = DraftDestination::Unavailable;
         match config::profiles_for_environment(&self.environment) {
             Ok(profiles) => self.profiles = profiles,
             Err(error) => {
@@ -174,7 +185,9 @@ impl Desktop {
         };
         self.job = None;
         match result {
-            Ok(Event::Preview(Preview::Ready(sender))) => self.sender = Some(Arc::from(sender)),
+            Ok(Event::Preview(Preview::Ready(sender))) => {
+                self.destination = DraftDestination::Ready(Arc::from(sender))
+            }
             Ok(Event::Preview(Preview::NeedsSetup(reason))) => {
                 self.notice = format!("Setup needed · {reason}");
                 if self.profiles.is_empty() {
@@ -184,18 +197,11 @@ impl Desktop {
                 }
             }
             Ok(Event::Sent(receipt)) => {
-                let ids = receipt
-                    .message_ids
-                    .iter()
-                    .map(i64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                self.notice = format!(
-                    "Delivered to {} using profile ‘{}’. Telegram message IDs {ids}",
-                    receipt.destination, receipt.profile
-                );
+                self.notice = receipt_text(&receipt);
                 self.message.clear();
+                self.destination = DraftDestination::NextDraft;
             }
+            Ok(Event::Tested(receipt)) => self.notice = receipt_text(&receipt),
             Ok(Event::Setup(setup, error)) => {
                 self.form.token.clear();
                 self.notice = error.map(|error| error.to_string()).unwrap_or_default();
@@ -228,7 +234,7 @@ impl Desktop {
                 self.refresh(ui.ctx());
             }
         });
-        if let Some(sender) = &self.sender {
+        if let DraftDestination::Ready(sender) = &self.destination {
             ui.label(
                 RichText::new(format!(
                     "To  {}  ·  {}  ·  {}",
@@ -239,27 +245,37 @@ impl Desktop {
                 .strong(),
             );
         }
-        if self.sender.is_none() && self.job.is_none() && self.notice.is_empty() {
+        if matches!(self.destination, DraftDestination::Unavailable)
+            && self.job.is_none()
+            && self.notice.is_empty()
+        {
             ui.label(
                 "Choose a profile and refresh its destination, or connect a bot in Bot setup.",
             );
         }
         ui.add_space(8.0);
         let message_label = ui.label("Message");
-        ui.add(
-            egui::TextEdit::multiline(&mut self.message)
-                .desired_rows(7)
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(message_label.id);
+        let editor = ui
+            .add(
+                egui::TextEdit::multiline(&mut self.message)
+                    .desired_rows(7)
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(message_label.id);
+        if editor.changed() {
+            self.draft_changed(ui.ctx());
+        }
         if ui
             .add_enabled(
-                self.job.is_none() && self.sender.is_some() && !self.message.trim().is_empty(),
+                self.job.is_none()
+                    && matches!(self.destination, DraftDestination::Ready(_))
+                    && !self.message.trim().is_empty(),
                 primary_button("Send message"),
             )
             .clicked()
-            && let Some(sender) = self.sender.clone()
+            && let DraftDestination::Ready(sender) = &self.destination
         {
+            let sender = Arc::clone(sender);
             let text = self.message.clone();
             self.start(ui.ctx(), Operation::Send, move |client| {
                 sender.send(&text, client).map(Event::Sent)
@@ -267,9 +283,49 @@ impl Desktop {
         }
     }
 
+    fn draft_changed(&mut self, ctx: &egui::Context) {
+        if self.message.is_empty() {
+            self.destination = DraftDestination::NextDraft;
+        } else if matches!(self.destination, DraftDestination::NextDraft) {
+            self.refresh(ctx);
+        }
+    }
+
+    fn leave_setup(&mut self, ctx: &egui::Context) {
+        self.form.token.clear();
+        self.setup = None;
+        self.notice.clear();
+        // An existing draft keeps its original recipient.
+        if let Some(saved) = self.saved.take()
+            && self.message.is_empty()
+        {
+            self.selected = Some(saved.profile().to_owned());
+            self.refresh(ctx);
+        }
+    }
+
     fn connect(&mut self, ui: &mut egui::Ui) {
         ui.heading(RichText::new("Connect a bot").strong().size(25.0));
         ui.add_space(8.0);
+        if let Some(saved) = &self.saved {
+            ui.label(format!(
+                "Saved profile ‘{}’ for {} (chat {}).",
+                saved.profile(),
+                saved.chat().name,
+                saved.chat().id
+            ));
+            if ui.add(primary_button("Send test message")).clicked() {
+                let saved = Arc::clone(saved);
+                self.start(ui.ctx(), Operation::Send, move |client| {
+                    saved.send(client).map(Event::Tested)
+                });
+            }
+            if ui.button("Continue to messages").clicked() {
+                self.page = Page::Send;
+                self.leave_setup(ui.ctx());
+            }
+            return;
+        }
         if let Some(setup) = &self.setup {
             ui.label(RichText::new(setup.bot_name()).strong());
             if let Some(link) = setup.pairing_link() {
@@ -297,16 +353,12 @@ impl Desktop {
                     self.form.name
                 ));
                 if ui.add(primary_button("Save profile")).clicked() {
-                    match setup.save() {
-                        Ok(name) => {
-                            self.selected = Some(name);
+                    match setup.save_for_test() {
+                        Ok(saved) => {
+                            self.saved = Some(Arc::new(saved));
                             self.setup = None;
                             self.form = SetupForm::default();
-                            self.page = Page::Send;
-                            if self.message.is_empty() {
-                                self.message = "tgs is ready to send notifications.".into();
-                            }
-                            self.refresh(ui.ctx());
+                            self.notice.clear();
                         }
                         Err(error) => self.notice = error.to_string(),
                     }
@@ -376,13 +428,30 @@ fn primary_button(text: &'static str) -> egui::Button<'static> {
         .min_size(egui::vec2(110.0, 32.0))
 }
 
+fn receipt_text(receipt: &SuccessReport) -> String {
+    let ids = receipt
+        .message_ids
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "Delivered to {} using profile ‘{}’. Telegram message IDs {ids}",
+        receipt.destination, receipt.profile
+    )
+}
+
 fn delivery_error(error: &TgsError) -> String {
     let delivered = error.delivered_message_ids().len();
     if delivered == 0 {
         return error.to_string();
     }
     let parts = if delivered == 1 { "part" } else { "parts" };
-    format!("Telegram received {delivered} {parts}. Check the chat before resending. {error}")
+    if error.delivery_unknown() {
+        format!("Telegram confirmed {delivered} {parts}. {error}")
+    } else {
+        format!("Telegram received {delivered} {parts}. Check the chat before resending. {error}")
+    }
 }
 
 impl eframe::App for Desktop {
@@ -415,9 +484,11 @@ impl eframe::App for Desktop {
                             ui.selectable_value(&mut self.page, Page::Connect, "Bot setup");
                         });
                         if self.page != before {
-                            self.form.token.clear();
-                            self.setup = None;
-                            self.notice.clear();
+                            if before == Page::Connect {
+                                self.leave_setup(ui.ctx());
+                            } else {
+                                self.notice.clear();
+                            }
                         }
                         ui.separator();
                         ui.add_space(8.0);
@@ -450,14 +521,17 @@ mod tests {
         tx.send(result).expect("queue result");
         Desktop {
             environment: Environment::default(),
-            client: Arc::new(TelegramClient::new(API_BASE, 10).expect("construct client")),
+            client: Arc::new(
+                TelegramClient::new("http://127.0.0.1:0", 10).expect("construct client"),
+            ),
             page: Page::Send,
             profiles: Vec::new(),
             selected: None,
-            sender: None,
+            destination: DraftDestination::Unavailable,
             message: "通知\nsecond line".into(),
             form: SetupForm::default(),
             setup: None,
+            saved: None,
             job: Some(Job {
                 result: rx,
                 operation: Operation::Send,
@@ -476,7 +550,7 @@ mod tests {
         app.profiles.push(("work".into(), false));
         app.poll();
         assert!(app.page == Page::Send);
-        assert!(app.sender.is_none());
+        assert!(matches!(app.destination, DraftDestination::Unavailable));
     }
 
     #[test]
@@ -490,7 +564,42 @@ mod tests {
         let mut app = app_with_result(Ok(Event::Sent(SuccessReport::new("office", "7", vec![14]))));
         app.poll();
         assert!(app.message.is_empty());
+        assert!(matches!(app.destination, DraftDestination::NextDraft));
         assert!(app.notice.contains("office"));
         assert!(app.notice.contains("14"));
+    }
+    #[test]
+    fn new_draft_requests_a_fresh_preview_when_the_last_profile_is_gone() {
+        let mut app = app_with_result(Ok(Event::Sent(SuccessReport::new("office", "7", vec![14]))));
+        app.poll();
+        let dir = std::env::temp_dir().join(format!("tgs-draft-preview-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("isolated directory");
+        let path = dir.join("config.json");
+        config::init_profile(&path, "office").expect("create profile");
+        config::remove_profile(&path, "office").expect("remove previous profile");
+        app.environment = Environment::from_values([(
+            "TGS_CONFIG".into(),
+            path.to_str().expect("path").to_owned(),
+        )]);
+        app.message = "new draft".into();
+        app.draft_changed(&egui::Context::default());
+        let job = app.job.take().expect("preview job");
+        assert!(job.operation == Operation::Preview);
+        let event = job.result.recv().expect("completion").expect("preview");
+        assert!(matches!(event, Event::Preview(Preview::NeedsSetup(_))));
+        std::fs::remove_dir_all(dir).expect("cleanup");
+        assert!(matches!(app.destination, DraftDestination::Unavailable));
+    }
+
+    #[test]
+    fn optional_setup_test_receipt_preserves_an_existing_draft() {
+        let mut app = app_with_result(Ok(Event::Tested(SuccessReport::new(
+            "new-profile",
+            "9",
+            vec![15],
+        ))));
+        app.poll();
+        assert_eq!(app.message, "通知\nsecond line");
+        assert!(app.notice.contains("new-profile"));
     }
 }

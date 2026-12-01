@@ -150,22 +150,57 @@ pub fn execute(
         &format!("Saved profile `{name}`. Send with: {send_command}"),
     )?;
     if confirm(io, "Send a test notification now? [y/N] ", false)? {
-        let options = SendOptions {
-            parse_mode: crate::split::ParseMode::Plain,
-            disable_notification: false,
-            disable_web_page_preview: true,
-            protect_content: false,
-            message_thread_id: None,
-        };
-        let ids = client.send_chunks(
-            &token,
-            &chat.id.to_string(),
-            &["tgs is ready to send notifications.".to_owned()],
-            &options,
-        )?;
-        SuccessReport::new(&name, &chat.id.to_string(), ids).write_to(io, OutputMode::Text)?;
+        send_test(&client, &token, &name, &chat)?.write_to(io, OutputMode::Text)?;
     }
     Ok(())
+}
+
+fn send_test(
+    client: &TelegramClient,
+    token: &str,
+    profile: &str,
+    chat: &BotChat,
+) -> Result<SuccessReport, TgsError> {
+    let destination = chat.id.to_string();
+    let options = SendOptions {
+        parse_mode: crate::split::ParseMode::Plain,
+        disable_notification: false,
+        disable_web_page_preview: true,
+        protect_content: false,
+        message_thread_id: None,
+    };
+    let ids = client.send_chunks(
+        token,
+        &destination,
+        &["tgs is ready to send notifications.".to_owned()],
+        &options,
+    )?;
+    Ok(SuccessReport::new(profile, &destination, ids))
+}
+
+/// A saved, confirmed destination for an optional setup test. Ordinary profile
+/// or environment resolution cannot redirect this test.
+pub struct SetupTest {
+    profile: String,
+    token: String,
+    chat: BotChat,
+}
+
+impl SetupTest {
+    /// Profile just saved by the wizard.
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// Verified chat to display before sending the test.
+    pub fn chat(&self) -> &BotChat {
+        &self.chat
+    }
+
+    /// Sends the standard test notification with the confirmed bot and chat.
+    pub fn send(&self, client: &TelegramClient) -> Result<SuccessReport, TgsError> {
+        send_test(client, &self.token, &self.profile, &self.chat)
+    }
 }
 
 fn save_profile(
@@ -481,6 +516,21 @@ impl NewProfile {
     /// Saves the confirmed numeric destination using the original snapshot.
     /// The first profile becomes the default. Returns the new profile's name.
     pub fn save(&self) -> Result<String, TgsError> {
+        self.persist()?;
+        Ok(self.name.clone())
+    }
+
+    /// Saves the profile, then returns the destination for an explicit test.
+    pub fn save_for_test(&self) -> Result<SetupTest, TgsError> {
+        let chat = self.persist()?;
+        Ok(SetupTest {
+            profile: self.name.clone(),
+            token: self.token.clone(),
+            chat: chat.clone(),
+        })
+    }
+
+    fn persist(&self) -> Result<&BotChat, TgsError> {
         let chat = self
             .destination()
             .ok_or_else(|| TgsError::usage("complete Telegram pairing first"))?;
@@ -492,7 +542,7 @@ impl NewProfile {
             chat,
             self.initial.default_profile.is_none(),
         )?;
-        Ok(self.name.clone())
+        Ok(chat)
     }
 }
 
