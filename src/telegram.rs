@@ -389,12 +389,17 @@ impl<S: Sleeper> TelegramClient<S> {
                 .agent
                 .post(&url)
                 .send_json(&request)
-                .map_err(|error| request_failure("request", error))?;
+                .map_err(send_failure)?;
             let status = response.status().as_u16();
             let envelope: TelegramResponse = response.body_mut().read_json().map_err(|_| {
-                TgsError::telegram(format!(
+                let error = TgsError::telegram(format!(
                     "Telegram returned an unreadable response (HTTP {status})"
-                ))
+                ));
+                if (400..500).contains(&status) {
+                    error
+                } else {
+                    error.with_unknown_delivery()
+                }
             })?;
 
             if status == 429 {
@@ -433,7 +438,10 @@ impl<S: Sleeper> TelegramClient<S> {
             return envelope
                 .result
                 .map(|message| message.message_id)
-                .ok_or_else(|| TgsError::telegram("Telegram success response omitted message_id"));
+                .ok_or_else(|| {
+                    TgsError::telegram("Telegram success response omitted message_id")
+                        .with_unknown_delivery()
+                });
         }
         Err(TgsError::telegram("Telegram retry state was exhausted"))
     }
@@ -448,6 +456,27 @@ impl<S: Sleeper> BotIdentityLookup for TelegramClient<S> {
 impl<S: Sleeper> BotChatLookup for TelegramClient<S> {
     fn recent_chats(&self, token: &str) -> Result<Vec<BotChat>, TgsError> {
         self.fetch_recent_chats(token)
+    }
+}
+
+fn send_failure(error: ureq::Error) -> TgsError {
+    use ureq::Error;
+    // Once a POST may have left this process, losing its receipt is ambiguous.
+    // These failures precede transmission to Telegram.
+    let before_send = matches!(
+        error,
+        Error::BadUri(_)
+            | Error::Http(_)
+            | Error::HostNotFound
+            | Error::ConnectionFailed
+            | Error::InvalidProxyUrl
+            | Error::ConnectProxyFailed(_)
+    ) || matches!(&error, Error::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused);
+    let error = request_failure("request", error);
+    if before_send {
+        error
+    } else {
+        error.with_unknown_delivery()
     }
 }
 

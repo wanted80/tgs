@@ -256,6 +256,29 @@ fn malformed_response_is_actionable() {
         .send_chunks("token", "1", &["hello".to_owned()], &options())
         .expect_err("malformed");
     assert!(error.message().contains("unreadable response"));
+    assert!(error.delivery_unknown());
+    assert!(error.message().contains("Check the chat"));
+    assert!(error.delivered_message_ids().is_empty());
+}
+
+#[test]
+fn missing_receipt_preserves_confirmed_ids_and_flags_the_next_part_as_unknown() {
+    let server = server(vec![
+        ("200 OK", r#"{"ok":true,"result":{"message_id":10}}"#),
+        ("200 OK", r#"{"ok":true}"#),
+    ]);
+    let client = TelegramClient::new(&server.base, 2).expect("client");
+    let error = client
+        .send_chunks("token", "1", &["first".into(), "second".into()], &options())
+        .expect_err("missing receipt");
+    let mut json = Vec::new();
+    error.write_to(&mut json, true).expect("report");
+    let report: serde_json::Value = serde_json::from_slice(&json).expect("JSON");
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["chunks_sent"], 1);
+    assert_eq!(report["message_ids"], serde_json::json!([10]));
+    assert_eq!(report["delivery_unknown"], true);
+    assert_eq!(server.methods.lock().expect("methods").len(), 2);
 }
 
 #[test]
@@ -277,6 +300,7 @@ fn reports_partial_delivery() {
         )
         .expect_err("partial");
     assert_eq!(error.status(), "partial");
+    assert!(!error.delivery_unknown());
     assert_eq!(error.delivered_message_ids(), [10]);
 }
 
@@ -301,6 +325,7 @@ fn timeout_is_reported_without_an_automatic_retry() {
         .send_chunks("token", "1", &["hello".to_owned()], &options())
         .expect_err("timeout");
     assert!(error.message().contains("request timed out"));
+    assert!(error.delivery_unknown());
     assert_eq!(
         server.methods.lock().expect("methods").as_slice(),
         ["sendMessage"]

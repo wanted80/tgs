@@ -95,6 +95,6 @@ exit $testExit
 | Send to that team chat | `tgs --profile team "The release is live."` |
 | See all delivery options | `tgs send --help` |
 
-For an unattended runner, supply `TGS_TOKEN` and `TGS_CHAT_ID` through its secret store, or run `tgs setup` once as its user. The saved configuration contains your bot token. Keep it private. Scripts can request a delivery receipt with `--output json`. If a failure reports partial delivery, check the chat before retrying.
+For an unattended runner, supply `TGS_TOKEN` and `TGS_CHAT_ID` through its secret store, or run `tgs setup` once as its user. The saved configuration contains your bot token. Keep it private. Scripts can request a delivery receipt with `--output json`. If delivery fails, `message_ids` lists the parts Telegram confirmed. When a receipt is lost, the report also includes `"delivery_unknown": true`. Check the chat before retrying to avoid duplicate messages.
 
 [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

@@ -30,6 +30,7 @@ pub struct TgsError {
     kind: ErrorKind,
     message: String,
     delivered_message_ids: Vec<i64>,
+    delivery_unknown: bool,
 }
 
 impl TgsError {
@@ -84,7 +85,21 @@ impl TgsError {
             kind,
             message: message.into(),
             delivered_message_ids: Vec::new(),
+            delivery_unknown: false,
         }
+    }
+
+    /// Marks the current part as possibly accepted without a usable receipt.
+    pub(crate) fn with_unknown_delivery(mut self) -> Self {
+        self.delivery_unknown = true;
+        self.message
+            .push_str(". Delivery is unknown for this part. Check the chat before resending.");
+        self
+    }
+
+    /// Whether Telegram may have accepted the part that failed to produce a receipt.
+    pub fn delivery_unknown(&self) -> bool {
+        self.delivery_unknown
     }
 
     /// Attaches message IDs delivered before a later failure.
@@ -140,7 +155,10 @@ pub struct FailureReport<'a> {
     pub status: &'static str,
     /// Redacted actionable message.
     pub error: &'a str,
-    /// Number of chunks delivered before failure.
+    /// Present and true when the current part might also have been delivered.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_unknown: bool,
+    /// Number of chunks confirmed before failure.
     pub chunks_sent: usize,
     /// Telegram message IDs delivered before failure.
     pub message_ids: &'a [i64],
@@ -152,6 +170,7 @@ impl<'a> From<&'a TgsError> for FailureReport<'a> {
             schema_version: 1,
             status: error.status(),
             error: error.message(),
+            delivery_unknown: error.delivery_unknown(),
             chunks_sent: error.delivered_message_ids().len(),
             message_ids: error.delivered_message_ids(),
         }
