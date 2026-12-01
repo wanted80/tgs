@@ -6,7 +6,7 @@ I made `tgs` for my own use to replace a tool I wrote by hand in Go years ago. I
 
 ## Send your first message
 
-1. Download and extract the archive for your computer. Choose `apple-darwin` for macOS, `linux-gnu` for Linux, or the Windows `.zip`. Choose `aarch64` for Apple Silicon or ARM64 Linux, and `x86_64` for Intel or AMD. Each archive has a matching SHA-256 checksum. [Download tgs](https://github.com/wanted80/tgs/releases/latest)
+1. Download and extract the CLI archive (its name starts with `tgs-v`) for your computer. Choose `apple-darwin` for macOS, `linux-gnu` for Linux, or the Windows `.zip`. Choose `aarch64` for Apple Silicon or ARM64 Linux, and `x86_64` for Intel or AMD. Each archive has a matching SHA-256 checksum. [Download tgs](https://github.com/wanted80/tgs/releases/latest)
 2. Open a terminal in the extracted folder. Run `./tgs setup` on Linux or macOS, or `.\tgs.exe setup` in Windows PowerShell. The wizard helps you connect an existing bot or create one. Paste the token at the hidden prompt when asked. [Open BotFather in Telegram](https://t.me/BotFather)
 3. For a private chat, open the pairing link on your phone and tap **Start**. Back in the terminal, confirm the destination and accept the test message. You can also choose a group or a channel in the wizard. For a channel, give the bot permission to post.
 
@@ -24,7 +24,9 @@ Look for the message in Telegram. Add `--verbose` for a receipt in the terminal.
 
 ## Try the desktop app
 
-Run the optional app from a checkout with the project’s Rust toolchain installed. On Linux, use a graphical session with OpenGL and either Wayland or X11.
+Starting with the first release that includes the desktop app, choose the archive named `tgs-desktop-v…` for your computer. Extract it and open `tgs-desktop` or `tgs-desktop.exe` on Windows. On Linux, use a graphical session with OpenGL and either Wayland or X11. [Release downloads](https://github.com/wanted80/tgs/releases)
+
+You can also start the desktop app from a checkout with the project’s Rust toolchain.
 
 ```sh
 cargo run --locked -p tgs-desktop

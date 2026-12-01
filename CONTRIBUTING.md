@@ -83,8 +83,9 @@ creates the tag for each draft release.
 After creating the draft, Release Please calls the reusable binary workflow with
 its tag output. A tag push alone does not start binary publication: Release
 Please creates the tag before the draft exists. The workflow checks that the
-release is a mutable draft, builds the five targets from that tag, and publishes
-only after every archive and SHA-256 upload succeeds. Each GitHub CLI operation
+release is a mutable draft and builds separate CLI and desktop archives for each
+of the five targets from that tag. It publishes only after all ten archives and
+their SHA-256 checksums upload successfully. Each GitHub CLI operation
 selects the repository explicitly. Runs for the same tag are serialized.
 
 If a build or upload fails, the release stays a draft. Rerun failed jobs, or
