@@ -107,7 +107,7 @@ pub fn execute_with_base(
         Command::Send(args) => {
             let Some(message) = io.read_message(
                 args.source.as_ref(),
-                crate::input::message_limit(args.max_chunks),
+                args.parse_mode.input_limit(args.max_chunks),
             )?
             else {
                 return write_text(io, cli::HELP);

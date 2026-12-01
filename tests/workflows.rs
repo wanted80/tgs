@@ -1492,6 +1492,39 @@ fn desktop_setup_checks_the_destination_and_shares_the_saved_profile_with_the_cl
 }
 
 #[test]
+fn formatted_single_request_accepts_expanded_source_from_a_file() {
+    let directory = Directory::new();
+    let env = environment(
+        &directory.config(),
+        &[("TGS_TOKEN", TOKEN), ("TGS_CHAT_ID", "7")],
+    );
+    let html = "&amp;".repeat(4096);
+    let file = directory.0.join("formatted.html");
+    fs::write(&file, &html).expect("source");
+    let server = support::server(vec![("200 OK", SENT)]);
+    execute(
+        &[
+            "--parse-mode",
+            "html",
+            "--no-label",
+            "--max-chunks",
+            "1",
+            "--file",
+            file.to_str().expect("path"),
+        ],
+        &env,
+        &mut Terminal::new(&[]),
+        &server.base,
+    )
+    .expect("one formatted send");
+    let requests = server.bodies.lock().expect("requests");
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&requests[0]).expect("request");
+    assert_eq!(body["text"], html);
+    assert_eq!(body["parse_mode"], "HTML");
+}
+
+#[test]
 fn desktop_pairing_can_retry_before_confirmation_and_detects_a_concurrent_cli_edit() {
     use tgs_cli::setup::{DestinationChoice, NewProfile};
     use tgs_cli::telegram::TelegramClient;

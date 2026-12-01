@@ -19,6 +19,15 @@ pub enum ParseMode {
 }
 
 impl ParseMode {
+    /// Raw input byte budget before parsing. Telegram's Bot API accepts up to
+    /// 32 KiB of formatted source before it expands entities and checks the text.
+    pub fn input_limit(self, max_chunks: usize) -> usize {
+        match self {
+            Self::Plain => crate::input::message_limit(max_chunks),
+            Self::Html | Self::MarkdownV2 => 32 * 1024,
+        }
+    }
+
     /// Returns the Telegram API name, or none for plain text.
     pub const fn telegram_name(self) -> Option<&'static str> {
         match self {
@@ -50,26 +59,7 @@ pub fn prepare_message(
     parse_mode: ParseMode,
     max_chunks: usize,
 ) -> Result<Vec<String>, TgsError> {
-    validate_size(message, max_chunks)?;
-    validate_text(message)?;
-    let character_count = message.chars().count();
-    if parse_mode != ParseMode::Plain && character_count > TELEGRAM_TEXT_LIMIT {
-        return Err(TgsError::usage(
-            "formatted messages cannot exceed 4096 characters; arbitrary splitting could invalidate formatting",
-        ));
-    }
-    let chunks = if character_count <= TELEGRAM_TEXT_LIMIT {
-        vec![message.to_owned()]
-    } else {
-        split_plain_at(message, TELEGRAM_TEXT_LIMIT, max_chunks)?
-    };
-    if chunks.len() > max_chunks {
-        return Err(TgsError::usage(format!(
-            "message requires {} chunks, exceeding --max-chunks {max_chunks}",
-            chunks.len()
-        )));
-    }
-    Ok(chunks)
+    prepare(message, "", parse_mode, max_chunks)
 }
 
 /// Prepares messages with a generated header while preserving Telegram limits.
@@ -79,54 +69,69 @@ pub(crate) fn prepare_labeled_message(
     parse_mode: ParseMode,
     max_chunks: usize,
 ) -> Result<Vec<String>, TgsError> {
-    validate_size(message, max_chunks)?;
+    prepare(message, &format!("{header}\n"), parse_mode, max_chunks)
+}
+
+fn prepare(
+    message: &str,
+    prefix: &str,
+    mode: ParseMode,
+    max_chunks: usize,
+) -> Result<Vec<String>, TgsError> {
+    if max_chunks == 0 {
+        return Err(TgsError::usage("--max-chunks must be greater than zero"));
+    }
+    let byte_limit = mode.input_limit(max_chunks);
+    if mode != ParseMode::Plain {
+        if prefix.len().saturating_add(message.len()) > byte_limit {
+            return Err(TgsError::usage(
+                "formatted source including the label exceeds the 32 KiB input limit",
+            ));
+        }
+        validate_text(message)?;
+        // A body made entirely of words and spaces has no markup to collapse.
+        // Reject that common overflow locally even when the label is escaped.
+        let literal = message.trim();
+        if literal.len() > TELEGRAM_TEXT_LIMIT
+            && literal.chars().all(|c| c.is_alphanumeric() || c == ' ')
+            && literal.chars().count() > TELEGRAM_TEXT_LIMIT
+        {
+            return Err(TgsError::usage("formatted message exceeds 4096 characters"));
+        }
+        // Telegram parses HTML/Markdown before applying its 4096-character
+        // limit. Splitting here could break an entity or its markup.
+        return Ok(vec![format!("{prefix}{message}")]);
+    }
+
+    if message.len() > byte_limit {
+        return Err(TgsError::usage(
+            "message exceeds the input size limit for --max-chunks (absolute maximum 16 MiB)",
+        ));
+    }
     validate_text(message)?;
-    let prefix = format!("{header}\n");
-    let prefix_length = prefix.chars().count();
-    let capacity = TELEGRAM_TEXT_LIMIT
-        .checked_sub(prefix_length)
-        .ok_or_else(|| {
-            TgsError::usage("generated message label exceeds Telegram's 4096-character limit")
-        })?;
+    let capacity = TELEGRAM_TEXT_LIMIT.saturating_sub(prefix.chars().count());
     if capacity == 0 {
         return Err(TgsError::usage(
             "generated message label leaves no room for message text",
         ));
     }
-
-    let message_length = message.chars().count();
-    if parse_mode != ParseMode::Plain && message_length > capacity {
-        return Err(TgsError::usage(
-            "formatted message and label cannot exceed 4096 characters; arbitrary splitting could invalidate formatting",
-        ));
+    let count = message.chars().count();
+    if count <= capacity {
+        return Ok(vec![format!("{prefix}{message}")]);
     }
-    let bodies = if message_length <= capacity {
-        vec![message.to_owned()]
-    } else {
-        split_plain_at(message, capacity, max_chunks)?
-    };
-    if bodies.len() > max_chunks {
+    if count.div_ceil(capacity) > max_chunks {
         return Err(TgsError::usage(format!(
-            "message requires {} chunks, exceeding --max-chunks {max_chunks}",
-            bodies.len()
+            "message exceeds --max-chunks {max_chunks}"
         )));
+    }
+    let bodies = split_plain_at(message, capacity, max_chunks)?;
+    if prefix.is_empty() {
+        return Ok(bodies);
     }
     Ok(bodies
         .into_iter()
         .map(|body| format!("{prefix}{body}"))
         .collect())
-}
-
-fn validate_size(message: &str, max_chunks: usize) -> Result<(), TgsError> {
-    if max_chunks == 0 {
-        return Err(TgsError::usage("--max-chunks must be greater than zero"));
-    }
-    if message.len() > crate::input::message_limit(max_chunks) {
-        return Err(TgsError::usage(
-            "message exceeds the input size limit for --max-chunks (absolute maximum 16 MiB)",
-        ));
-    }
-    Ok(())
 }
 
 /// Rejects non-text input before delivery; tabs and line endings remain supported.
@@ -509,18 +514,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_oversized_formatted_messages() {
-        let exact = "x".repeat(TELEGRAM_TEXT_LIMIT);
-        for mode in [ParseMode::Html, ParseMode::MarkdownV2] {
-            let chunks = prepare_message(&exact, mode, 1).expect("exact formatted boundary");
-            assert_eq!(chunks.len(), 1);
-            assert_eq!(chunks[0], exact);
-        }
+    // A long link target consumes source bytes while the rendered text is one character.
+    fn padded_link(mode: ParseMode, bytes: usize) -> String {
+        let (start, end) = match mode {
+            ParseMode::Html => (r#"<a href="https://example.com/"#, r#"">x</a>"#),
+            ParseMode::MarkdownV2 => ("[x](https://example.com/", ")"),
+            ParseMode::Plain => unreachable!("formatted fixture"),
+        };
+        format!(
+            "{start}{}{end}",
+            "a".repeat(bytes - start.len() - end.len())
+        )
+    }
 
-        let message = "x".repeat(TELEGRAM_TEXT_LIMIT + 1);
-        assert!(prepare_message(&message, ParseMode::Html, 10).is_err());
-        assert!(prepare_message(&message, ParseMode::MarkdownV2, 10).is_err());
+    #[test]
+    fn formatted_lengths_apply_to_raw_bytes_before_telegram_parses_entities() {
+        for (mode, source) in [
+            (ParseMode::Html, "&amp;".repeat(4000)),
+            (ParseMode::MarkdownV2, r"\!".repeat(4096)),
+        ] {
+            assert_eq!(
+                prepare_message(&source, mode, 1).expect("one request"),
+                [source]
+            );
+            assert!(prepare_message(&"é".repeat(4097), mode, 1).is_err());
+            let raw = padded_link(mode, mode.input_limit(1));
+            assert!(prepare_message(&raw, mode, 1).is_ok());
+            assert!(prepare_message(&format!("{raw}é"), mode, 10).is_err());
+        }
     }
 
     #[test]
@@ -589,10 +610,11 @@ mod tests {
     #[test]
     fn formatted_labeled_messages_are_unsplittable() {
         let header = "[source · device]";
-        let capacity = TELEGRAM_TEXT_LIMIT - header.chars().count() - 1;
         for mode in [ParseMode::Html, ParseMode::MarkdownV2] {
-            assert!(prepare_labeled_message(&"x".repeat(capacity), header, mode, 1).is_ok());
-            assert!(prepare_labeled_message(&"x".repeat(capacity + 1), header, mode, 10).is_err());
+            let raw = padded_link(mode, mode.input_limit(1) - header.len() - 1);
+            let one = prepare_labeled_message(&raw, header, mode, 1).expect("exact raw byte limit");
+            assert_eq!(one, [format!("{header}\n{raw}")]);
+            assert!(prepare_labeled_message(&format!("{raw}x"), header, mode, 10).is_err());
         }
     }
 }
