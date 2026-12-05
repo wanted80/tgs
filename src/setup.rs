@@ -113,18 +113,7 @@ pub fn execute(
         .is_none_or(|value| value == name)
         || confirm(io, "Use this profile by default? [Y/n] ", true)?;
 
-    let mut config = initial.clone();
-    config.profiles.insert(
-        name.clone(),
-        Profile {
-            token: token.clone(),
-            chat_id: Some(chat.id.to_string()),
-        },
-    );
-    if select_default {
-        config.default_profile = Some(name.clone());
-    }
-    config.save_if_unchanged(&path, &initial)?;
+    save_profile(&path, &initial, &name, &token, &chat, select_default)?;
     let mut send_command = "tgs".to_owned();
     if args.config.is_some() {
         send_command.push_str(" --config PATH");
@@ -161,22 +150,79 @@ pub fn execute(
         &format!("Saved profile `{name}`. Send with: {send_command}"),
     )?;
     if confirm(io, "Send a test notification now? [y/N] ", false)? {
-        let options = SendOptions {
-            parse_mode: crate::split::ParseMode::Plain,
-            disable_notification: false,
-            disable_web_page_preview: true,
-            protect_content: false,
-            message_thread_id: None,
-        };
-        let ids = client.send_chunks(
-            &token,
-            &chat.id.to_string(),
-            &["tgs is ready to send notifications.".to_owned()],
-            &options,
-        )?;
-        SuccessReport::new(&name, &chat.id.to_string(), ids).write_to(io, OutputMode::Text)?;
+        send_test(&client, &token, &name, &chat)?.write_to(io, OutputMode::Text)?;
     }
     Ok(())
+}
+
+fn send_test(
+    client: &TelegramClient,
+    token: &str,
+    profile: &str,
+    chat: &BotChat,
+) -> Result<SuccessReport, TgsError> {
+    let destination = chat.id.to_string();
+    let options = SendOptions {
+        parse_mode: crate::split::ParseMode::Plain,
+        disable_notification: false,
+        disable_web_page_preview: true,
+        protect_content: false,
+        message_thread_id: None,
+    };
+    let ids = client.send_chunks(
+        token,
+        &destination,
+        &["tgs is ready to send notifications.".to_owned()],
+        &options,
+    )?;
+    Ok(SuccessReport::new(profile, &destination, ids))
+}
+
+/// A saved, confirmed destination for an optional setup test. Ordinary profile
+/// or environment resolution cannot redirect this test.
+pub struct SetupTest {
+    profile: String,
+    token: String,
+    chat: BotChat,
+}
+
+impl SetupTest {
+    /// Profile just saved by the wizard.
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    /// Verified chat to display before sending the test.
+    pub fn chat(&self) -> &BotChat {
+        &self.chat
+    }
+
+    /// Sends the standard test notification with the confirmed bot and chat.
+    pub fn send(&self, client: &TelegramClient) -> Result<SuccessReport, TgsError> {
+        send_test(client, &self.token, &self.profile, &self.chat)
+    }
+}
+
+fn save_profile(
+    path: &std::path::Path,
+    initial: &Config,
+    name: &str,
+    token: &str,
+    chat: &BotChat,
+    select_default: bool,
+) -> Result<(), TgsError> {
+    let mut config = initial.clone();
+    config.profiles.insert(
+        name.to_owned(),
+        Profile {
+            token: token.to_owned(),
+            chat_id: Some(chat.id.to_string()),
+        },
+    );
+    if select_default {
+        config.default_profile = Some(name.to_owned());
+    }
+    config.save_if_unchanged(path, initial)
 }
 
 fn canceled<T>() -> Result<T, TgsError> {
@@ -275,16 +321,8 @@ fn pair(
     qr: bool,
     io: &mut impl Console,
 ) -> Result<BotChat, TgsError> {
-    client.check_pairing(token)?;
-    let username = username.ok_or_else(|| {
-        TgsError::telegram("bot has no username for pairing; use `tgs setup --chat-id ID`")
-    })?;
-    let mut random = [0_u8; 16];
-    getrandom::fill(&mut random)
-        .map_err(|_| TgsError::config("cannot generate a secure pairing code"))?;
-    let challenge = encode_pairing_challenge(&random)?;
-    let parameter = if group { "startgroup" } else { "start" };
-    let link = format!("https://t.me/{username}?{parameter}={challenge}");
+    let pairing = Pairing::begin(client, token, username, group)?;
+    let link = &pairing.link;
     write_line(
         io,
         if group {
@@ -293,7 +331,7 @@ fn pair(
             "Open this link in Telegram and press Start:"
         },
     )?;
-    write_line(io, &link)?;
+    write_line(io, link)?;
     if qr {
         let qr = qrcode::QrCode::new(link.as_bytes())
             .map_err(|_| TgsError::config("cannot render the pairing QR code"))?;
@@ -315,13 +353,50 @@ fn pair(
             write_line(io, "Press Enter to check Telegram, or q to cancel.")?;
             continue;
         }
-        if let Some(chat) = client.find_pairing(token, &challenge, username, group)? {
+        if let Some(chat) = pairing.check(client, token)? {
             return Ok(chat);
         }
         write_line(
             io,
             "The pairing message has not arrived. Use the link above and press Start again. If another application reads this bot's updates, use setup --chat-id ID.",
         )?;
+    }
+}
+
+struct Pairing {
+    username: String,
+    challenge: String,
+    group: bool,
+    link: String,
+}
+
+impl Pairing {
+    fn begin(
+        client: &TelegramClient,
+        token: &str,
+        username: Option<&str>,
+        group: bool,
+    ) -> Result<Self, TgsError> {
+        client.check_pairing(token)?;
+        let username = username.ok_or_else(|| {
+            TgsError::telegram("bot has no username for pairing; use `tgs setup --chat-id ID`")
+        })?;
+        let mut random = [0_u8; 16];
+        getrandom::fill(&mut random)
+            .map_err(|_| TgsError::config("cannot generate a secure pairing code"))?;
+        let challenge = encode_pairing_challenge(&random)?;
+        let parameter = if group { "startgroup" } else { "start" };
+        let link = format!("https://t.me/{username}?{parameter}={challenge}");
+        Ok(Self {
+            username: username.to_owned(),
+            challenge,
+            group,
+            link,
+        })
+    }
+
+    fn check(&self, client: &TelegramClient, token: &str) -> Result<Option<BotChat>, TgsError> {
+        client.find_pairing(token, &self.challenge, &self.username, self.group)
     }
 }
 
@@ -332,6 +407,143 @@ fn encode_pairing_challenge(random: &[u8; 16]) -> Result<String, TgsError> {
             .map_err(|_| TgsError::config("cannot encode pairing code"))?;
     }
     Ok(challenge)
+}
+
+/// How a new profile's destination should be verified before saving it.
+pub enum DestinationChoice<'a> {
+    /// Pair by starting the bot in a private chat.
+    Private,
+    /// Pair by adding the bot to a group.
+    Group,
+    /// Inspect a supplied numeric ID or channel username directly.
+    Chat(&'a str),
+}
+
+enum DestinationStep {
+    Pairing(Pairing),
+    Confirm(BotChat),
+}
+
+/// A verified bot and an unsaved profile. Dropping it cancels setup. The token
+/// and initial configuration stay private throughout pairing and confirmation.
+pub struct NewProfile {
+    path: std::path::PathBuf,
+    initial: Config,
+    name: String,
+    token: String,
+    bot_name: String,
+    step: DestinationStep,
+}
+
+impl NewProfile {
+    /// Checks local inputs, verifies the bot and starts destination discovery.
+    /// Existing profile names are rejected before contacting Telegram.
+    pub fn begin(
+        environment: &Environment,
+        name: String,
+        token: String,
+        choice: DestinationChoice<'_>,
+        client: &TelegramClient,
+    ) -> Result<Self, TgsError> {
+        crate::config::validate_profile_name(&name)?;
+        crate::config::validate_token(&token)?;
+        if let DestinationChoice::Chat(id) = choice {
+            crate::config::validate_chat_id(id)?;
+        }
+        let path = resolve_config_path(None, environment)?;
+        let initial = Config::load_optional(&path)?;
+        if initial.profiles.contains_key(&name) {
+            return Err(TgsError::usage(
+                "choose a new profile name; this one already exists",
+            ));
+        }
+        let identity = client.get_me(&token)?;
+        let step = match choice {
+            DestinationChoice::Chat(id) => {
+                DestinationStep::Confirm(client.inspect_chat(&token, id)?)
+            }
+            DestinationChoice::Private | DestinationChoice::Group => {
+                DestinationStep::Pairing(Pairing::begin(
+                    client,
+                    &token,
+                    identity.username.as_deref(),
+                    matches!(choice, DestinationChoice::Group),
+                )?)
+            }
+        };
+        Ok(Self {
+            path,
+            initial,
+            name,
+            token,
+            bot_name: identity.display_name,
+            step,
+        })
+    }
+
+    /// Verified display name of the bot being connected.
+    pub fn bot_name(&self) -> &str {
+        &self.bot_name
+    }
+
+    /// Link to open in Telegram while pairing is in progress.
+    pub fn pairing_link(&self) -> Option<&str> {
+        match &self.step {
+            DestinationStep::Pairing(pairing) => Some(&pairing.link),
+            DestinationStep::Confirm(_) => None,
+        }
+    }
+
+    /// Checks once for the expected Start message. The same link remains usable
+    /// if the message has not arrived yet.
+    pub fn check_pairing(&mut self, client: &TelegramClient) -> Result<(), TgsError> {
+        if let DestinationStep::Pairing(pairing) = &self.step
+            && let Some(chat) = pairing.check(client, &self.token)?
+        {
+            self.step = DestinationStep::Confirm(chat);
+        }
+        Ok(())
+    }
+
+    /// Chat to show for confirmation once discovery succeeds.
+    pub fn destination(&self) -> Option<&BotChat> {
+        match &self.step {
+            DestinationStep::Pairing(_) => None,
+            DestinationStep::Confirm(chat) => Some(chat),
+        }
+    }
+
+    /// Saves the confirmed numeric destination using the original snapshot.
+    /// The first profile becomes the default. Returns the new profile's name.
+    pub fn save(&self) -> Result<String, TgsError> {
+        self.persist()?;
+        Ok(self.name.clone())
+    }
+
+    /// Saves the profile, then returns the destination for an explicit test.
+    pub fn save_for_test(&self) -> Result<SetupTest, TgsError> {
+        let chat = self.persist()?;
+        Ok(SetupTest {
+            profile: self.name.clone(),
+            token: self.token.clone(),
+            chat: chat.clone(),
+        })
+    }
+
+    fn persist(&self) -> Result<&BotChat, TgsError> {
+        let chat = self
+            .destination()
+            .ok_or_else(|| TgsError::usage("complete Telegram pairing first"))?;
+        save_profile(
+            &self.path,
+            &self.initial,
+            &self.name,
+            &self.token,
+            chat,
+            self.initial.default_profile.is_none(),
+        )?;
+        Ok(chat)
+    }
 }
 
 /// Checks the resolved token and destination without sending or changing Telegram state.

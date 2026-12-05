@@ -6,7 +6,7 @@ I made `tgs` for my own use to replace a tool I wrote by hand in Go years ago. I
 
 ## Send your first message
 
-1. Download and extract the archive for your computer. Choose `apple-darwin` for macOS, `linux-gnu` for Linux, or the Windows `.zip`. Choose `aarch64` for Apple Silicon or ARM64 Linux, and `x86_64` for Intel or AMD. Each archive has a matching SHA-256 checksum. [Download tgs](https://github.com/wanted80/tgs/releases/latest)
+1. Download and extract the CLI archive (its name starts with `tgs-v`) for your computer. Choose `apple-darwin` for macOS, `linux-gnu` for Linux, or the Windows `.zip`. Choose `aarch64` for Apple Silicon or ARM64 Linux, and `x86_64` for Intel or AMD. Each archive has a matching SHA-256 checksum. [Download tgs](https://github.com/wanted80/tgs/releases/latest)
 2. Open a terminal in the extracted folder. Run `./tgs setup` on Linux or macOS, or `.\tgs.exe setup` in Windows PowerShell. The wizard helps you connect an existing bot or create one. Paste the token at the hidden prompt when asked. [Open BotFather in Telegram](https://t.me/BotFather)
 3. For a private chat, open the pairing link on your phone and tap **Start**. Back in the terminal, confirm the destination and accept the test message. You can also choose a group or a channel in the wizard. For a channel, give the bot permission to post.
 
@@ -21,6 +21,20 @@ Look for the message in Telegram. Add `--verbose` for a receipt in the terminal.
 ![Terminal recording of choosing Send a message, typing “The backup is ready.” and seeing the delivery receipt.](docs/guided-send.gif)
 
 *This recording uses a sample chat and a local stand-in for Telegram.*
+
+## Try the desktop app
+
+Starting with the first release that includes the desktop app, choose the archive named `tgs-desktop-v…` for your computer. Extract it and open `tgs-desktop` or `tgs-desktop.exe` on Windows. On Linux, use a graphical session with OpenGL and either Wayland or X11. [Release downloads](https://github.com/wanted80/tgs/releases)
+
+You can also start the desktop app from a checkout with the project’s Rust toolchain.
+
+```sh
+cargo run --locked -p tgs-desktop
+```
+
+Choose **Bot setup**, paste the token from BotFather, and choose a private chat, group, or known destination. For pairing, open the link in Telegram, press **Start**, then choose **Check for chat** in the app. Review the destination and choose **Save profile**. Choose **Send test message** to send one notification through the confirmed bot to the displayed chat, or **Continue to messages** to skip the test.
+
+On **Send**, check the displayed chat, write a message, and choose **Send message**. After delivery, starting another draft checks the destination again. Both interfaces share the same profiles. Environment overrides apply to ordinary sends in both interfaces. Plain `cargo build --locked` builds the CLI on its own.
 
 ## Put it to work
 
@@ -83,6 +97,6 @@ exit $testExit
 | Send to that team chat | `tgs --profile team "The release is live."` |
 | See all delivery options | `tgs send --help` |
 
-For an unattended runner, supply `TGS_TOKEN` and `TGS_CHAT_ID` through its secret store, or run `tgs setup` once as its user. The saved configuration contains your bot token. Keep it private. Scripts can request a delivery receipt with `--output json`. If a failure reports partial delivery, check the chat before retrying.
+For an unattended runner, supply `TGS_TOKEN` and `TGS_CHAT_ID` through its secret store, or run `tgs setup` once as its user. The saved configuration contains your bot token. Keep it private. Scripts can request a delivery receipt with `--output json`. If delivery fails, `message_ids` lists the parts Telegram confirmed. When a receipt is lost, the report also includes `"delivery_unknown": true`. Check the chat before retrying to avoid duplicate messages.
 
 [Contributing](CONTRIBUTING.md) · [MIT license](LICENSE)

@@ -8,7 +8,7 @@ Use the pinned container in `.devcontainer`, either through a compatible editor 
 
 ```sh
 docker build -t tgs-dev:1.100 .devcontainer
-docker run --rm -v "$PWD:/workspace" -w /workspace tgs-dev:1.100 cargo test --locked --all-targets --all-features
+docker run --rm -v "$PWD:/workspace" -w /workspace tgs-dev:1.100 cargo test --workspace --locked --all-targets --all-features
 ```
 
 With rustup, Cargo selects Rust 1.100.0 and the required components from `rust-toolchain.toml`. The container provides the same toolchain.
@@ -44,13 +44,13 @@ Mutation testing is intentionally not a per-commit CI gate because a full run is
 Run all of these before considering a change complete:
 
 ```sh
-cargo fmt --check
-cargo check --locked --all-targets --all-features
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
-cargo build --locked --release
-cargo package --locked
+cargo fmt --all --check
+cargo check --workspace --locked --all-targets --all-features
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-targets --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
+cargo build --workspace --locked --release
+cargo publish -p tgs-cli --locked --registry crates-io --dry-run
 cargo audit
 ```
 
@@ -63,7 +63,7 @@ Install the same reviewed audit version used by CI if needed:
 cargo install cargo-audit --version 0.23.0 --locked
 ```
 
-`cargo package --locked` validates the archive that would be published. Before the first crates.io release, inspect `cargo package --list`, confirm that the package name is available and correct, and publish manually only after explicit approval. Crate publication is intentionally not automated.
+The Cargo publish dry run builds and verifies the CLI archive. Inspect its contents with `cargo package -p tgs-cli --list`.
 
 ## Pull requests and releases
 
@@ -83,16 +83,24 @@ creates the tag for each draft release.
 After creating the draft, Release Please calls the reusable binary workflow with
 its tag output. A tag push alone does not start binary publication: Release
 Please creates the tag before the draft exists. The workflow checks that the
-release is a mutable draft, builds the five targets from that tag, and publishes
-only after every archive and SHA-256 upload succeeds. Each GitHub CLI operation
+release is a mutable draft and builds separate CLI and desktop archives for each
+of the five targets from that tag. It publishes only after all ten archives and
+their SHA-256 checksums upload successfully. Each GitHub CLI operation
 selects the repository explicitly. Runs for the same tag are serialized.
 
 If a build or upload fails, the release stays a draft. Rerun failed jobs, or
 dispatch **Release binaries** from `main` with the existing draft tag as the
 `tag` input. Successful uploads can be replaced while the release remains a
 draft. Once published, rerunning an upload is rejected at preflight; use a new
-version for an already sealed release. Crates.io publication
-remains a separate manual decision.
+version for an already sealed release.
+
+### Publish the CLI to crates.io
+
+After the binary workflow publishes the GitHub release, it starts **Publish to crates.io** on `main`. The workflow checks that the stable release is public and immutable, then packages `tgs-cli` at the tag's version using the tagged Rust toolchain. The desktop app ships in the GitHub release archives.
+
+Store `CARGO_REGISTRY_TOKEN` in the `crates-io` GitHub environment, with deployment restricted to the `main` branch. Scope the token to `tgs-cli`. The first upload needs `publish-new` and later versions need `publish-update`. [Manage crates.io tokens](https://crates.io/settings/tokens)
+
+To publish an existing release or retry an interrupted upload, run **Publish to crates.io** on `main` with its tag. A retry skips an existing version when its checksum matches the tagged package and the version is active. After publication, install the CLI with `cargo install --locked tgs-cli`.
 
 CI separately checks that Release Please uses manifest mode and that draft/tag
 settings remain enabled. Workflow edits should also pass `actionlint`

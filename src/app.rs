@@ -107,7 +107,7 @@ pub fn execute_with_base(
         Command::Send(args) => {
             let Some(message) = io.read_message(
                 args.source.as_ref(),
-                crate::input::message_limit(args.max_chunks),
+                args.parse_mode.input_limit(args.max_chunks),
             )?
             else {
                 return write_text(io, cli::HELP);
@@ -127,9 +127,10 @@ fn guided_send(
     api_base: &str,
 ) -> Result<(), TgsError> {
     let args = SendArgs::default();
-    let mut credentials = match crate::connection_state(&args, environment)? {
-        crate::ConnectionState::Ready(credentials) => credentials,
-        crate::ConnectionState::NeedsSetup(reason) => {
+    let client = crate::telegram::TelegramClient::new(api_base, args.timeout)?;
+    let sender = match crate::guided::GuidedSender::preview(None, environment, &client)? {
+        crate::guided::Preview::Ready(sender) => sender,
+        crate::guided::Preview::NeedsSetup(reason) => {
             write_line(io, &format!("Setup needed: {reason}."))?;
             if crate::setup::confirm(io, "Start guided setup now? [y/N] ", false)? {
                 crate::setup::execute(&Default::default(), environment, io, api_base)?;
@@ -137,16 +138,13 @@ fn guided_send(
             return Ok(());
         }
     };
-    let label = crate::resolve_label(&args, environment)?;
-    let client = crate::telegram::TelegramClient::new(api_base, args.timeout)?;
-    let chat = client.inspect_chat(&credentials.token, &credentials.destination)?;
-    // Usernames and local settings can change while the user is composing.
-    credentials.destination = chat.id.to_string();
     write_line(
         io,
         &format!(
             "Send to {} (chat {}) using profile `{}`.",
-            chat.name, chat.id, credentials.profile
+            sender.chat().name,
+            sender.chat().id,
+            sender.profile()
         ),
     )?;
     let text = io.prompt_with_limit(
@@ -156,8 +154,7 @@ fn guided_send(
     if text.trim().is_empty() {
         return Ok(());
     }
-    crate::deliver_message(&args, &text, &credentials, label, &client)?
-        .write_to(io, OutputMode::Text)
+    sender.send(&text, &client)?.write_to(io, OutputMode::Text)
 }
 
 /// Writes and flushes output without panicking or exposing underlying error data.

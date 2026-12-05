@@ -46,12 +46,15 @@ jobs:
           toolchain: ${{ matrix.rust }}
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --check
-      - run: cargo check --locked --all-targets --all-features
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked --all-targets --all-features
+      - run: cargo fmt --all --check
+      - run: cargo check --workspace --locked --all-targets --all-features
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --locked --all-targets --all-features
       - if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features
-      - run: cargo build --locked --release
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
+      - run: cargo build --workspace --locked --release
       - if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
-        run: cargo package --locked --target-dir "${{ runner.temp }}/tgs-package"
+        name: Verify the publishable CLI package
+        run: |
+          version=$(jq -er '.["."]' .release-please-manifest.json)
+          cargo publish -p "tgs-cli@$version" --locked --registry crates-io --dry-run --target-dir "$RUNNER_TEMP/tgs-package"

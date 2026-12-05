@@ -1,0 +1,67 @@
+name: Publish to crates.io
+
+on:
+  repository_dispatch:
+    types: [publish-crates]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag (for example v1.0.1)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-${{ inputs.tag || github.event.client_payload.tag }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
+    steps:
+      - name: Require an immutable stable release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          gh release view "$RELEASE_TAG" --json isImmutable,isDraft,isPrerelease \
+            --jq '.isImmutable and (.isDraft | not) and (.isPrerelease | not)' | grep -Fx true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+          persist-credentials: false
+      - name: Verify the tagged package and check crates.io
+        id: plan
+        shell: bash
+        run: |
+          version=${RELEASE_TAG#v}
+          cargo package -p "tgs-cli@$version" --locked --registry crates-io --target-dir "$RUNNER_TEMP/tgs-package"
+          archive="$RUNNER_TEMP/tgs-package/package/tgs-cli-$version.crate"
+          checksum=$(sha256sum "$archive" | cut -d' ' -f1)
+          response="$RUNNER_TEMP/crates-io-version.json"
+          status=$(curl --silent --show-error --retry 3 --output "$response" --write-out '%{http_code}' \
+            --user-agent 'tgs publisher (https://github.com/wanted80/tgs)' \
+            "https://crates.io/api/v1/crates/tgs-cli/$version")
+          case "$status" in
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            200)
+              jq -e --arg checksum "$checksum" '.version | .checksum == $checksum and .yanked == false' "$response" >/dev/null \
+                || { echo "Published tgs-cli $version is yanked or differs from the tagged package" >&2; exit 1; }
+              echo "tgs-cli $version is already published"
+              ;;
+            *) echo "crates.io returned HTTP $status for tgs-cli $version" >&2; exit 1 ;;
+          esac
+      - name: Publish tgs-cli
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          : "${CARGO_REGISTRY_TOKEN:?Missing crates.io publishing credential}"
+          cargo publish -p "tgs-cli@${RELEASE_TAG#v}" --locked --registry crates-io

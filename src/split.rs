@@ -19,6 +19,15 @@ pub enum ParseMode {
 }
 
 impl ParseMode {
+    /// Raw input byte budget before parsing. Telegram's Bot API accepts up to
+    /// 32 KiB of formatted source before it expands entities and checks the text.
+    pub fn input_limit(self, max_chunks: usize) -> usize {
+        match self {
+            Self::Plain => crate::input::message_limit(max_chunks),
+            Self::Html | Self::MarkdownV2 => 32 * 1024,
+        }
+    }
+
     /// Returns the Telegram API name, or none for plain text.
     pub const fn telegram_name(self) -> Option<&'static str> {
         match self {
@@ -50,26 +59,7 @@ pub fn prepare_message(
     parse_mode: ParseMode,
     max_chunks: usize,
 ) -> Result<Vec<String>, TgsError> {
-    validate_size(message, max_chunks)?;
-    validate_text(message)?;
-    let character_count = message.chars().count();
-    if parse_mode != ParseMode::Plain && character_count > TELEGRAM_TEXT_LIMIT {
-        return Err(TgsError::usage(
-            "formatted messages cannot exceed 4096 characters; arbitrary splitting could invalidate formatting",
-        ));
-    }
-    let chunks = if character_count <= TELEGRAM_TEXT_LIMIT {
-        vec![message.to_owned()]
-    } else {
-        split_plain_at(message, TELEGRAM_TEXT_LIMIT, max_chunks)?
-    };
-    if chunks.len() > max_chunks {
-        return Err(TgsError::usage(format!(
-            "message requires {} chunks, exceeding --max-chunks {max_chunks}",
-            chunks.len()
-        )));
-    }
-    Ok(chunks)
+    prepare(message, "", 0, parse_mode, max_chunks)
 }
 
 /// Prepares messages with a generated header while preserving Telegram limits.
@@ -79,54 +69,81 @@ pub(crate) fn prepare_labeled_message(
     parse_mode: ParseMode,
     max_chunks: usize,
 ) -> Result<Vec<String>, TgsError> {
-    validate_size(message, max_chunks)?;
-    validate_text(message)?;
     let prefix = format!("{header}\n");
-    let prefix_length = prefix.chars().count();
-    let capacity = TELEGRAM_TEXT_LIMIT
-        .checked_sub(prefix_length)
-        .ok_or_else(|| {
-            TgsError::usage("generated message label exceeds Telegram's 4096-character limit")
-        })?;
+    let prefix_chars = prefix.chars().count();
+    let encoded = match parse_mode {
+        ParseMode::Plain => prefix,
+        ParseMode::Html => crate::escape_html(&prefix),
+        ParseMode::MarkdownV2 => crate::escape_markdown_v2(&prefix),
+    };
+    prepare(message, &encoded, prefix_chars, parse_mode, max_chunks)
+}
+
+fn prepare(
+    message: &str,
+    prefix: &str,
+    prefix_chars: usize,
+    mode: ParseMode,
+    max_chunks: usize,
+) -> Result<Vec<String>, TgsError> {
+    if max_chunks == 0 {
+        return Err(TgsError::usage("--max-chunks must be greater than zero"));
+    }
+    let byte_limit = mode.input_limit(max_chunks);
+    let capacity = TELEGRAM_TEXT_LIMIT.saturating_sub(prefix_chars);
+    if mode != ParseMode::Plain {
+        if prefix.len().saturating_add(message.len()) > byte_limit {
+            return Err(TgsError::usage(
+                "formatted source including the label exceeds the 32 KiB input limit",
+            ));
+        }
+        validate_text(message)?;
+        // A body made entirely of words and spaces has no markup to collapse.
+        // Reject that common overflow locally even when the label is escaped.
+        let literal = if prefix.is_empty() {
+            message.trim()
+        } else {
+            message.trim_end()
+        };
+        if literal.len() > capacity
+            && literal.chars().all(|c| c.is_alphanumeric() || c == ' ')
+            && literal.chars().count() > capacity
+        {
+            return Err(TgsError::usage("formatted message exceeds 4096 characters"));
+        }
+        // Telegram parses HTML/Markdown before applying its 4096-character
+        // limit. Splitting here could break an entity or its markup.
+        return Ok(vec![format!("{prefix}{message}")]);
+    }
+
+    if message.len() > byte_limit {
+        return Err(TgsError::usage(
+            "message exceeds the input size limit for --max-chunks (absolute maximum 16 MiB)",
+        ));
+    }
+    validate_text(message)?;
     if capacity == 0 {
         return Err(TgsError::usage(
             "generated message label leaves no room for message text",
         ));
     }
-
-    let message_length = message.chars().count();
-    if parse_mode != ParseMode::Plain && message_length > capacity {
-        return Err(TgsError::usage(
-            "formatted message and label cannot exceed 4096 characters; arbitrary splitting could invalidate formatting",
-        ));
+    let count = message.chars().count();
+    if count <= capacity {
+        return Ok(vec![format!("{prefix}{message}")]);
     }
-    let bodies = if message_length <= capacity {
-        vec![message.to_owned()]
-    } else {
-        split_plain_at(message, capacity, max_chunks)?
-    };
-    if bodies.len() > max_chunks {
+    if count.div_ceil(capacity) > max_chunks {
         return Err(TgsError::usage(format!(
-            "message requires {} chunks, exceeding --max-chunks {max_chunks}",
-            bodies.len()
+            "message exceeds --max-chunks {max_chunks}"
         )));
+    }
+    let bodies = split_plain_at(message, capacity, max_chunks)?;
+    if prefix.is_empty() {
+        return Ok(bodies);
     }
     Ok(bodies
         .into_iter()
         .map(|body| format!("{prefix}{body}"))
         .collect())
-}
-
-fn validate_size(message: &str, max_chunks: usize) -> Result<(), TgsError> {
-    if max_chunks == 0 {
-        return Err(TgsError::usage("--max-chunks must be greater than zero"));
-    }
-    if message.len() > crate::input::message_limit(max_chunks) {
-        return Err(TgsError::usage(
-            "message exceeds the input size limit for --max-chunks (absolute maximum 16 MiB)",
-        ));
-    }
-    Ok(())
 }
 
 /// Rejects non-text input before delivery; tabs and line endings remain supported.
@@ -159,62 +176,83 @@ fn is_blank(c: char) -> bool {
 }
 
 fn split_plain_at(message: &str, limit: usize, max_chunks: usize) -> Result<Vec<String>, TgsError> {
-    // Newline preferences can spend the chunk budget early. If that happens,
-    // retry with the furthest safe boundaries before rejecting a feasible input.
-    split_plain(message, limit, max_chunks, true)
-        .or_else(|_| split_plain(message, limit, max_chunks, false))
+    if let Some(chunks) = split_at_newlines(message, limit, max_chunks) {
+        return Ok(chunks);
+    }
+    shortest_partition(message, limit, max_chunks)
 }
 
-fn split_plain(
-    mut message: &str,
-    limit: usize,
-    max_chunks: usize,
-    prefer_newlines: bool,
-) -> Result<Vec<String>, TgsError> {
+// Prefer the last newline in each window when that partition is feasible.
+fn split_at_newlines(mut text: &str, limit: usize, cap: usize) -> Option<Vec<String>> {
     let mut result = Vec::new();
-    while !message.is_empty() {
-        if result.len() == max_chunks {
+    while !text.is_empty() {
+        let end = match text.char_indices().nth(limit) {
+            Some((upper, _)) => text[..upper].rfind('\n').map_or(upper, |i| i + 1),
+            None => text.len(),
+        };
+        let (chunk, rest) = text.split_at(end);
+        if result.len() == cap || chunk.chars().all(is_blank) {
+            return None;
+        }
+        result.push(chunk.to_owned());
+        text = rest;
+    }
+    Some(result)
+}
+
+// Breadth-first search over character boundaries. From each reachable start,
+// inspect only *new* ends in its window. Earlier starts reach those ends in
+// fewer or equal chunks. An end skipped for being blank cannot become valid
+// from a later start. Each character is therefore examined only once here.
+fn shortest_partition(text: &str, limit: usize, cap: usize) -> Result<Vec<String>, TgsError> {
+    let mut chars = text.chars().peekable();
+    // At each boundary store the length of its last chunk (at most 4096).
+    // Zero denotes an unreachable boundary, except for the initial boundary.
+    let mut lengths = vec![0_u16];
+    let mut last_visible_end = 0;
+    let mut start = 0;
+    while start < lengths.len() && chars.peek().is_some() {
+        if start == 0 || lengths[start] != 0 {
+            while lengths.len() - start <= limit {
+                let Some(c) = chars.next() else { break };
+                let end = lengths.len();
+                if !is_blank(c) {
+                    last_visible_end = end;
+                }
+                lengths.push(if last_visible_end > start {
+                    (end - start) as u16
+                } else {
+                    0
+                });
+            }
+        }
+        start += 1;
+    }
+    if chars.peek().is_some() || lengths.last() == Some(&0) {
+        return Err(TgsError::usage(
+            "message would contain a whitespace-only or invisible chunk; remove excess whitespace before sending",
+        ));
+    }
+
+    let mut result = Vec::new();
+    let mut position = lengths.len() - 1;
+    let mut bytes_end = text.len();
+    let mut reverse = text.char_indices().rev();
+    while position > 0 {
+        if result.len() == cap {
             return Err(TgsError::usage(format!(
-                "message exceeds --max-chunks {max_chunks}"
+                "message exceeds --max-chunks {cap}"
             )));
         }
-        let upper = message
-            .char_indices()
-            .nth(limit)
-            .map_or(message.len(), |(index, _)| index);
-        let mut end = upper;
-        if upper < message.len() {
-            if prefer_newlines {
-                end = message[..upper]
-                    .rfind('\n')
-                    .map_or(upper, |index| index + 1);
-            }
-            // A preferred newline must not create a blank chunk or strand a
-            // run of whitespace at the start of the next chunk.
-            if message[..end].chars().all(is_blank)
-                || message[end..].chars().take(limit).all(is_blank)
-            {
-                end = upper;
-            }
-            // Reserve the last text character for the next chunk if it would
-            // otherwise start with a full blank window. This also handles long
-            // blank runs followed by more text, not just short trailing runs.
-            if message[end..].chars().take(limit).all(is_blank)
-                && let Some((last_text, _)) = message[..end]
-                    .char_indices()
-                    .rfind(|(_, character)| !is_blank(*character))
-            {
-                end = last_text;
-            }
-        }
-        if message[..end].chars().all(is_blank) {
-            return Err(TgsError::usage(
-                "message would contain a whitespace-only or invisible chunk; remove excess whitespace before sending",
-            ));
-        }
-        result.push(message[..end].to_owned());
-        message = &message[end..];
+        let length = usize::from(lengths[position]);
+        let (bytes_start, _) = reverse
+            .nth(length - 1)
+            .ok_or_else(|| TgsError::usage("cannot locate message chunk boundary"))?;
+        result.push(text[bytes_start..bytes_end].to_owned());
+        position -= length;
+        bytes_end = bytes_start;
     }
+    result.reverse();
     Ok(result)
 }
 
@@ -318,6 +356,21 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_across_two_boundaries_allows_a_three_part_message() {
+        let limit = TELEGRAM_TEXT_LIMIT;
+        let message = format!("{}{}b ", "é".repeat(limit), " ".repeat(limit - 1));
+        let chunks = prepare_message(&message, ParseMode::Plain, 3).expect("feasible partition");
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks.concat(), message);
+        assert!(
+            chunks
+                .iter()
+                .all(|s| !s.trim().is_empty() && s.chars().count() <= limit)
+        );
+        assert!(prepare_message(&message, ParseMode::Plain, 2).is_err());
+    }
+
+    #[test]
     fn small_exhaustive_splits_accept_every_feasible_chunk_budget() {
         let alphabet = ['a', ' ', '\n', '😀'];
         for mut code in 0..4096 {
@@ -328,31 +381,35 @@ mod tests {
                     c
                 })
                 .collect();
-            let message: String = chars.iter().collect();
-            for limit in 1..=5 {
-                // Independent exhaustive partition oracle for this short input.
-                let mut minimum = vec![usize::MAX; chars.len() + 1];
-                minimum[chars.len()] = 0;
-                for start in (0..chars.len()).rev() {
-                    for end in start + 1..=(start + limit).min(chars.len()) {
-                        if chars[start..end].iter().any(|c| !c.is_whitespace()) {
-                            minimum[start] = minimum[start].min(minimum[end].saturating_add(1));
+            for size in 1..=chars.len() {
+                let chars = &chars[..size];
+                let message: String = chars.iter().collect();
+                for limit in 1..=5 {
+                    // Independent exhaustive partition oracle for this short input.
+                    let mut minimum = vec![usize::MAX; chars.len() + 1];
+                    minimum[chars.len()] = 0;
+                    for start in (0..chars.len()).rev() {
+                        for end in start + 1..=(start + limit).min(chars.len()) {
+                            if chars[start..end].iter().any(|c| !c.is_whitespace()) {
+                                minimum[start] = minimum[start].min(minimum[end].saturating_add(1));
+                            }
                         }
                     }
-                }
-                for cap in 1..=6 {
-                    let result = split_plain_at(&message, limit, cap);
-                    assert_eq!(
-                        result.is_ok(),
-                        minimum[0] <= cap,
-                        "input {message:?}, limit {limit}, cap {cap}"
-                    );
-                    if let Ok(chunks) = result {
-                        assert_eq!(chunks.concat(), message);
-                        assert!(chunks.len() <= cap);
-                        assert!(chunks.iter().all(
-                            |chunk| chunk.chars().count() <= limit && !chunk.trim().is_empty()
-                        ));
+                    for cap in 1..=6 {
+                        let result = split_plain_at(&message, limit, cap);
+                        assert_eq!(
+                            result.is_ok(),
+                            minimum[0] <= cap,
+                            "input {message:?}, limit {limit}, cap {cap}"
+                        );
+                        if let Ok(chunks) = result {
+                            assert_eq!(chunks.concat(), message);
+                            assert!(chunks.len() <= cap);
+                            assert!(
+                                chunks.iter().all(|chunk| chunk.chars().count() <= limit
+                                    && !chunk.trim().is_empty())
+                            );
+                        }
                     }
                 }
             }
@@ -469,18 +526,34 @@ mod tests {
         );
     }
 
-    #[test]
-    fn rejects_oversized_formatted_messages() {
-        let exact = "x".repeat(TELEGRAM_TEXT_LIMIT);
-        for mode in [ParseMode::Html, ParseMode::MarkdownV2] {
-            let chunks = prepare_message(&exact, mode, 1).expect("exact formatted boundary");
-            assert_eq!(chunks.len(), 1);
-            assert_eq!(chunks[0], exact);
-        }
+    // A long link target consumes source bytes while the rendered text is one character.
+    fn padded_link(mode: ParseMode, bytes: usize) -> String {
+        let (start, end) = match mode {
+            ParseMode::Html => (r#"<a href="https://example.com/"#, r#"">x</a>"#),
+            ParseMode::MarkdownV2 => ("[x](https://example.com/", ")"),
+            ParseMode::Plain => unreachable!("formatted fixture"),
+        };
+        format!(
+            "{start}{}{end}",
+            "a".repeat(bytes - start.len() - end.len())
+        )
+    }
 
-        let message = "x".repeat(TELEGRAM_TEXT_LIMIT + 1);
-        assert!(prepare_message(&message, ParseMode::Html, 10).is_err());
-        assert!(prepare_message(&message, ParseMode::MarkdownV2, 10).is_err());
+    #[test]
+    fn formatted_lengths_apply_to_raw_bytes_before_telegram_parses_entities() {
+        for (mode, source) in [
+            (ParseMode::Html, "&amp;".repeat(4000)),
+            (ParseMode::MarkdownV2, r"\!".repeat(4096)),
+        ] {
+            assert_eq!(
+                prepare_message(&source, mode, 1).expect("one request"),
+                [source]
+            );
+            assert!(prepare_message(&"é".repeat(4097), mode, 1).is_err());
+            let raw = padded_link(mode, mode.input_limit(1));
+            assert!(prepare_message(&raw, mode, 1).is_ok());
+            assert!(prepare_message(&format!("{raw}é"), mode, 10).is_err());
+        }
     }
 
     #[test]
@@ -549,10 +622,15 @@ mod tests {
     #[test]
     fn formatted_labeled_messages_are_unsplittable() {
         let header = "[source · device]";
-        let capacity = TELEGRAM_TEXT_LIMIT - header.chars().count() - 1;
         for mode in [ParseMode::Html, ParseMode::MarkdownV2] {
-            assert!(prepare_labeled_message(&"x".repeat(capacity), header, mode, 1).is_ok());
-            assert!(prepare_labeled_message(&"x".repeat(capacity + 1), header, mode, 10).is_err());
+            let encoded = match mode {
+                ParseMode::MarkdownV2 => r"\[source · device\]",
+                _ => header,
+            };
+            let raw = padded_link(mode, mode.input_limit(1) - encoded.len() - 1);
+            let one = prepare_labeled_message(&raw, header, mode, 1).expect("exact raw byte limit");
+            assert_eq!(one, [format!("{encoded}\n{raw}")]);
+            assert!(prepare_labeled_message(&format!("{raw}x"), header, mode, 10).is_err());
         }
     }
 }
