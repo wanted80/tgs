@@ -3075,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "tgs-cli"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "getrandom 0.4.3",
  "hostname",
@@ -3088,7 +3088,7 @@ dependencies = [
 
 [[package]]
 name = "tgs-desktop"
-version = "0.1.0"
+version = "1.1.0"
 dependencies = [
  "eframe",
  "tgs-cli",
