@@ -54,4 +54,7 @@ jobs:
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
       - run: cargo build --workspace --locked --release
       - if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
-        run: cargo package --locked --target-dir "${{ runner.temp }}/tgs-package"
+        name: Verify the publishable CLI package
+        run: |
+          version=$(jq -er '.["."]' .release-please-manifest.json)
+          cargo publish -p "tgs-cli@$version" --locked --registry crates-io --dry-run --target-dir "$RUNNER_TEMP/tgs-package"

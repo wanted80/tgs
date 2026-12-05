@@ -85,4 +85,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.tag }}
-        run: gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --verify-tag
+        run: |
+          gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --verify-tag
+          gh api --method POST "repos/$GH_REPO/dispatches" -f event_type=publish-crates -f "client_payload[tag]=$RELEASE_TAG"

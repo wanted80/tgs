@@ -50,7 +50,7 @@ cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 cargo test --workspace --locked --all-targets --all-features
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
 cargo build --workspace --locked --release
-cargo package --locked
+cargo publish -p tgs-cli --locked --registry crates-io --dry-run
 cargo audit
 ```
 
@@ -63,7 +63,7 @@ Install the same reviewed audit version used by CI if needed:
 cargo install cargo-audit --version 0.23.0 --locked
 ```
 
-`cargo package --locked` validates the archive that would be published. Before the first crates.io release, inspect `cargo package --list`, confirm that the package name is available and correct, and publish manually only after explicit approval. Crate publication is intentionally not automated.
+The Cargo publish dry run builds and verifies the CLI archive. Inspect its contents with `cargo package -p tgs-cli --list`.
 
 ## Pull requests and releases
 
@@ -92,8 +92,15 @@ If a build or upload fails, the release stays a draft. Rerun failed jobs, or
 dispatch **Release binaries** from `main` with the existing draft tag as the
 `tag` input. Successful uploads can be replaced while the release remains a
 draft. Once published, rerunning an upload is rejected at preflight; use a new
-version for an already sealed release. Crates.io publication
-remains a separate manual decision.
+version for an already sealed release.
+
+### Publish the CLI to crates.io
+
+After the binary workflow publishes the GitHub release, it starts **Publish to crates.io** on `main`. The workflow checks that the stable release is public and immutable, then packages `tgs-cli` at the tag's version using the tagged Rust toolchain. The desktop app ships in the GitHub release archives.
+
+Store `CARGO_REGISTRY_TOKEN` in the `crates-io` GitHub environment, with deployment restricted to the `main` branch. Scope the token to `tgs-cli`. The first upload needs `publish-new` and later versions need `publish-update`. [Manage crates.io tokens](https://crates.io/settings/tokens)
+
+To publish an existing release or retry an interrupted upload, run **Publish to crates.io** on `main` with its tag. A retry skips an existing version when its checksum matches the tagged package and the version is active. After publication, install the CLI with `cargo install --locked tgs-cli`.
 
 CI separately checks that Release Please uses manifest mode and that draft/tag
 settings remain enabled. Workflow edits should also pass `actionlint`
