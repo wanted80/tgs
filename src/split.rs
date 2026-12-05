@@ -59,7 +59,7 @@ pub fn prepare_message(
     parse_mode: ParseMode,
     max_chunks: usize,
 ) -> Result<Vec<String>, TgsError> {
-    prepare(message, "", parse_mode, max_chunks)
+    prepare(message, "", 0, parse_mode, max_chunks)
 }
 
 /// Prepares messages with a generated header while preserving Telegram limits.
@@ -69,12 +69,20 @@ pub(crate) fn prepare_labeled_message(
     parse_mode: ParseMode,
     max_chunks: usize,
 ) -> Result<Vec<String>, TgsError> {
-    prepare(message, &format!("{header}\n"), parse_mode, max_chunks)
+    let prefix = format!("{header}\n");
+    let prefix_chars = prefix.chars().count();
+    let encoded = match parse_mode {
+        ParseMode::Plain => prefix,
+        ParseMode::Html => crate::escape_html(&prefix),
+        ParseMode::MarkdownV2 => crate::escape_markdown_v2(&prefix),
+    };
+    prepare(message, &encoded, prefix_chars, parse_mode, max_chunks)
 }
 
 fn prepare(
     message: &str,
     prefix: &str,
+    prefix_chars: usize,
     mode: ParseMode,
     max_chunks: usize,
 ) -> Result<Vec<String>, TgsError> {
@@ -82,6 +90,7 @@ fn prepare(
         return Err(TgsError::usage("--max-chunks must be greater than zero"));
     }
     let byte_limit = mode.input_limit(max_chunks);
+    let capacity = TELEGRAM_TEXT_LIMIT.saturating_sub(prefix_chars);
     if mode != ParseMode::Plain {
         if prefix.len().saturating_add(message.len()) > byte_limit {
             return Err(TgsError::usage(
@@ -91,10 +100,14 @@ fn prepare(
         validate_text(message)?;
         // A body made entirely of words and spaces has no markup to collapse.
         // Reject that common overflow locally even when the label is escaped.
-        let literal = message.trim();
-        if literal.len() > TELEGRAM_TEXT_LIMIT
+        let literal = if prefix.is_empty() {
+            message.trim()
+        } else {
+            message.trim_end()
+        };
+        if literal.len() > capacity
             && literal.chars().all(|c| c.is_alphanumeric() || c == ' ')
-            && literal.chars().count() > TELEGRAM_TEXT_LIMIT
+            && literal.chars().count() > capacity
         {
             return Err(TgsError::usage("formatted message exceeds 4096 characters"));
         }
@@ -109,7 +122,6 @@ fn prepare(
         ));
     }
     validate_text(message)?;
-    let capacity = TELEGRAM_TEXT_LIMIT.saturating_sub(prefix.chars().count());
     if capacity == 0 {
         return Err(TgsError::usage(
             "generated message label leaves no room for message text",
@@ -611,9 +623,13 @@ mod tests {
     fn formatted_labeled_messages_are_unsplittable() {
         let header = "[source · device]";
         for mode in [ParseMode::Html, ParseMode::MarkdownV2] {
-            let raw = padded_link(mode, mode.input_limit(1) - header.len() - 1);
+            let encoded = match mode {
+                ParseMode::MarkdownV2 => r"\[source · device\]",
+                _ => header,
+            };
+            let raw = padded_link(mode, mode.input_limit(1) - encoded.len() - 1);
             let one = prepare_labeled_message(&raw, header, mode, 1).expect("exact raw byte limit");
-            assert_eq!(one, [format!("{header}\n{raw}")]);
+            assert_eq!(one, [format!("{encoded}\n{raw}")]);
             assert!(prepare_labeled_message(&format!("{raw}x"), header, mode, 10).is_err());
         }
     }

@@ -167,10 +167,7 @@ fn deliver_message(
     client: &TelegramClient,
 ) -> Result<SuccessReport, TgsError> {
     let chunks = match label {
-        Some(label) => {
-            let header = label.header(args.parse_mode);
-            split::prepare_labeled_message(message, &header, args.parse_mode, args.max_chunks)?
-        }
+        Some(label) => label.prepare_message(message, args.parse_mode, args.max_chunks)?,
         None => split::prepare_message(message, args.parse_mode, args.max_chunks)?,
     };
     let options = SendOptions {
@@ -311,24 +308,22 @@ struct MessageLabel {
 }
 
 impl MessageLabel {
-    fn header(&self, parse_mode: split::ParseMode) -> String {
-        match parse_mode {
-            split::ParseMode::Plain => format!(
+    fn prepare_message(
+        &self,
+        message: &str,
+        mode: split::ParseMode,
+        max_chunks: usize,
+    ) -> Result<Vec<String>, TgsError> {
+        let header = if mode == split::ParseMode::Plain {
+            format!(
                 "[{} · {}]",
                 escape_plain_label(&self.source),
                 escape_plain_label(&self.device)
-            ),
-            split::ParseMode::Html => format!(
-                "[{} · {}]",
-                escape_html(&self.source),
-                escape_html(&self.device)
-            ),
-            split::ParseMode::MarkdownV2 => format!(
-                "\\[{} · {}\\]",
-                escape_markdown_v2(&self.source),
-                escape_markdown_v2(&self.device)
-            ),
-        }
+            )
+        } else {
+            format!("[{} · {}]", self.source, self.device)
+        };
+        split::prepare_labeled_message(message, &header, mode, max_chunks)
     }
 }
 
@@ -558,16 +553,22 @@ mod tests {
             device: "host_*.example".to_owned(),
         };
         assert_eq!(
-            label.header(split::ParseMode::Plain),
-            "[a<&\\[b\\] · host_*.example]"
+            label
+                .prepare_message("x", split::ParseMode::Plain, 1)
+                .expect("message"),
+            ["[a<&\\[b\\] · host_*.example]\nx"]
         );
         assert_eq!(
-            label.header(split::ParseMode::Html),
-            "[a&lt;&amp;[b] · host_*.example]"
+            label
+                .prepare_message("x", split::ParseMode::Html, 1)
+                .expect("message"),
+            ["[a&lt;&amp;[b] · host_*.example]\nx"]
         );
         assert_eq!(
-            label.header(split::ParseMode::MarkdownV2),
-            "\\[a<&\\[b\\] · host\\_\\*\\.example\\]"
+            label
+                .prepare_message("x", split::ParseMode::MarkdownV2, 1)
+                .expect("message"),
+            ["\\[a<&\\[b\\] · host\\_\\*\\.example\\]\nx"]
         );
     }
 

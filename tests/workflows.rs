@@ -1533,6 +1533,48 @@ fn desktop_setup_test_keeps_verified_credentials_and_chat_until_explicit_send() 
 }
 
 #[test]
+fn formatted_literal_counts_the_rendered_label_before_sending() {
+    let directory = Directory::new();
+    let env = environment(
+        &directory.config(),
+        &[
+            ("TGS_TOKEN", TOKEN),
+            ("TGS_CHAT_ID", "7"),
+            ("TGS_SOURCE", "a[&]"),
+            ("TGS_DEVICE", "機"),
+        ],
+    );
+    let capacity = 4096 - "[a[&] · 機]\n".chars().count();
+    let exact = "é".repeat(capacity);
+    for mode in ["html", "markdown-v2"] {
+        let server = support::server(vec![("200 OK", SENT)]);
+        let mut terminal = Terminal::new(&[]);
+        let over = format!(" {exact}");
+        let error = execute(
+            &["--parse-mode", mode, &over],
+            &env,
+            &mut terminal,
+            &server.base,
+        )
+        .expect_err("label and body exceed Telegram's limit");
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.message().contains("4096"));
+        assert!(server.methods.lock().expect("requests").is_empty());
+        execute(
+            &["--parse-mode", mode, &exact],
+            &env,
+            &mut terminal,
+            &server.base,
+        )
+        .expect("exact rendered limit");
+        assert_eq!(
+            server.methods.lock().expect("requests").as_slice(),
+            ["sendMessage"]
+        );
+    }
+}
+
+#[test]
 fn formatted_single_request_accepts_expanded_source_from_a_file() {
     let directory = Directory::new();
     let env = environment(
