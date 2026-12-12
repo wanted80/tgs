@@ -7,6 +7,17 @@ on:
         description: Existing tag for the draft release
         required: true
         type: string
+    secrets:
+      MACOS_CERTIFICATE_P12_BASE64:
+        required: false
+      MACOS_CERTIFICATE_PASSWORD:
+        required: false
+      MACOS_SIGNING_IDENTITY:
+        required: false
+      WINDOWS_CERTIFICATE_PFX_BASE64:
+        required: false
+      WINDOWS_CERTIFICATE_PASSWORD:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
@@ -56,15 +67,14 @@ jobs:
     with:
       revision: ${{ needs.preflight.outputs.revision }}
 
-  upload:
+  build:
     needs: [preflight, audit]
-    strategy:
+    permissions:
+      contents: read
+    strategy: &platforms
       fail-fast: false
       matrix:
-        app:
-          - { package: tgs-cli, bin: tgs }
-          - { package: tgs-desktop, bin: tgs-desktop }
-        platform:
+        include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
@@ -75,22 +85,141 @@ jobs:
             os: macos-latest
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-    runs-on: ${{ matrix.platform.os }}
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.preflight.outputs.revision }}
-      - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
+          persist-credentials: false
+      - name: Build both binaries from the audited commit
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          cargo build --workspace --bins --release --locked --target "$TARGET"
+          mkdir dist
+          suffix=''
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix='.exe'; fi
+          cp "target/$TARGET/release/tgs$suffix" "target/$TARGET/release/tgs-desktop$suffix" LICENSE README.md dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          bin: ${{ matrix.app.bin }}
-          package: ${{ matrix.app.package }}
-          ref: refs/tags/${{ inputs.tag }}
-          target: ${{ matrix.platform.target }}
-          archive: $bin-$tag-$target
-          checksum: sha256
-          locked: true
-          include: LICENSE,README.md
-          token: ${{ secrets.GITHUB_TOKEN }}
+          name: unsigned-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  # Use a fresh runner without a checkout. Cargo build scripts never see
+  # release credentials, the signing material or a write-capable token.
+  upload:
+    needs: build
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy: *platforms
+    runs-on: ${{ matrix.os }}
+    env:
+      TARGET: ${{ matrix.target }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: dist
+      - name: Restore executable permissions
+        if: runner.os != 'Windows'
+        run: chmod 755 dist/tgs dist/tgs-desktop
+      - name: Sign macOS executables when configured
+        if: runner.os == 'macOS'
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          if [[ -z "$CERTIFICATE$PASSWORD$IDENTITY" ]]; then
+            echo "No Developer ID configured. Using GitHub attestations only."
+            exit 0
+          fi
+          [[ -n "$CERTIFICATE" && -n "$PASSWORD" && -n "$IDENTITY" ]]
+          umask 077
+          p12="$RUNNER_TEMP/tgs.p12"
+          keychain="$RUNNER_TEMP/tgs.keychain-db"
+          pass=$(openssl rand -hex 32)
+          trap 'rm -f "$p12"; security delete-keychain "$keychain"' EXIT
+          printf '%s' "$CERTIFICATE" | base64 -D > "$p12"
+          security create-keychain -p "$pass" "$keychain"
+          security unlock-keychain -p "$pass" "$keychain"
+          security import "$p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pass" "$keychain" >/dev/null
+          for bin in dist/tgs dist/tgs-desktop; do
+            codesign --force --keychain "$keychain" --sign "$IDENTITY" --timestamp --options runtime "$bin"
+            codesign --verify --strict "$bin"
+          done
+      - name: Sign Windows executables when configured
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          if (!$env:CERTIFICATE -and !$env:PASSWORD) {
+            Write-Output 'No Authenticode certificate configured. Using GitHub attestations only.'
+            exit 0
+          }
+          if (!$env:CERTIFICATE -or !$env:PASSWORD) { throw 'Incomplete signing credentials' }
+          $pfx = Join-Path $env:RUNNER_TEMP 'tgs.pfx'
+          $password = ConvertTo-SecureString $env:PASSWORD -AsPlainText -Force
+          try {
+            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERTIFICATE))
+            $cert = Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My
+            foreach ($bin in 'dist/tgs.exe', 'dist/tgs-desktop.exe') {
+              $signature = Set-AuthenticodeSignature -FilePath $bin -Certificate $cert -HashAlgorithm SHA256 -TimestampServer 'http://timestamp.digicert.com'
+              if ($signature.Status -ne 'Valid' -or !$signature.TimeStamperCertificate) { throw 'Signature verification failed' }
+            }
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+            if ($cert) { Remove-Item -LiteralPath $cert.PSPath -DeleteKey -Force }
+          }
+      - name: Package Windows archives
+        if: runner.os == 'Windows'
+        working-directory: dist
+        shell: pwsh
+        run: |
+          foreach ($bin in 'tgs', 'tgs-desktop') {
+            Compress-Archive -Path "$bin.exe", 'LICENSE', 'README.md' -DestinationPath "../$bin-$env:RELEASE_TAG-$env:TARGET.zip"
+          }
+      - name: Package Unix archives
+        if: runner.os != 'Windows'
+        run: |
+          for bin in tgs tgs-desktop; do
+            tar -czf "$bin-$RELEASE_TAG-$TARGET.tar.gz" -C dist "$bin" LICENSE README.md
+          done
+      - name: Calculate SHA-256 checksums
+        shell: bash
+        run: |
+          for archive in tgs*-"$RELEASE_TAG-$TARGET".*; do
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              shasum -a 256 "$archive" > "$archive.sha256"
+            else
+              sha256sum "$archive" > "$archive.sha256"
+            fi
+          done
+      - name: Sign provenance for executables and archives
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/tgs*
+            tgs*-${{ inputs.tag }}-${{ matrix.target }}.*
+          create-storage-record: false
+      - name: Upload to the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft | grep -Fx true
+          gh release upload "$RELEASE_TAG" tgs*-"$RELEASE_TAG-$TARGET".* --clobber
 
   publish:
     # GitHub skips this job unless every matrix upload (archive + checksum) succeeds.
