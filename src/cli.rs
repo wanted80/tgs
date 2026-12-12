@@ -208,6 +208,44 @@ pub enum Command {
     Version,
 }
 
+/// Complete CLI grammar. The original, exhaustively matchable [`Command`]
+/// and its argument structs remain source-compatible with tgs-cli 1.1.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Invocation {
+    /// A command supported by the original library interface.
+    Command(Command),
+    /// Send a file, with an optional caption from the message source.
+    Document(SendArgs, PathBuf),
+    /// Request protected storage during guided setup.
+    KeyringSetup(SetupArgs),
+    /// Retry retirement of an unused, path-scoped keyring credential.
+    Cleanup {
+        /// Configuration whose change produced the warning.
+        config: Option<PathBuf>,
+        /// Opaque cleanup code from the warning.
+        handle: String,
+    },
+    /// Protect an existing saved profile.
+    SecureProfile {
+        /// Explicit configuration path, if supplied.
+        config: Option<PathBuf>,
+        /// Profile to protect.
+        profile: String,
+    },
+}
+
+impl Invocation {
+    fn into_command(self) -> Result<Command, TgsError> {
+        match self {
+            Self::Command(command) => Ok(command),
+            _ => Err(TgsError::usage(
+                "this option requires the extended CLI interface (parse_invocation)",
+            )),
+        }
+    }
+}
+
 /// Guided setup options. Omitted profiles resolve to the default or a single profile.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SetupArgs {
@@ -234,11 +272,12 @@ pub struct StatusArgs {
     pub output: OutputMode,
 }
 
-const OPTIONS_WITH_VALUES: [&str; 14] = [
+const OPTIONS_WITH_VALUES: [&str; 15] = [
     "-m",
     "--message",
     "-f",
     "--file",
+    "--attach",
     "--profile",
     "--chat-id",
     "--config",
@@ -251,29 +290,42 @@ const OPTIONS_WITH_VALUES: [&str; 14] = [
     "--output",
 ];
 
+// Help, version and error mode must skip the same option values, including
+// values that look like flags. Inspect native strings before Unicode validation.
+fn standalone_options<T: AsRef<std::ffi::OsStr>>(
+    arguments: &[T],
+) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut cursor = arguments.iter();
+    std::iter::from_fn(move || {
+        let option = cursor.next()?.as_ref().to_str().unwrap_or_default();
+        if option == "--" {
+            return None;
+        }
+        let value = if OPTIONS_WITH_VALUES.contains(&option) {
+            cursor.next().and_then(|v| v.as_ref().to_str())
+        } else {
+            None
+        };
+        Some((option, value))
+    })
+    .fuse()
+}
+
 /// Detects an explicit JSON output request even when another argument is invalid.
 pub fn wants_json_errors(arguments: &[OsString]) -> bool {
-    let mut index = 0;
-    while index < arguments.len() {
-        let value = arguments[index].to_str().unwrap_or("");
-        if value == "--" {
-            break;
-        }
-        if value == "--output" && arguments.get(index + 1).is_some_and(|v| v == "json") {
-            return true;
-        }
-        index += if OPTIONS_WITH_VALUES.contains(&value) {
-            2
-        } else {
-            1
-        };
-    }
-    false
+    standalone_options(arguments).any(|pair| pair == ("--output", Some("json")))
 }
 
 /// Parses process arguments excluding the executable name.
 /// Non-Unicode arguments are rejected without echoing their contents.
 pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, TgsError> {
+    parse_invocation_os(arguments)?.into_command()
+}
+
+/// Parses all CLI features from native process arguments.
+pub fn parse_invocation_os(
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<Invocation, TgsError> {
     let values = arguments
         .into_iter()
         .map(|value| {
@@ -282,83 +334,70 @@ pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
                 .map_err(|_| TgsError::usage("arguments must contain valid Unicode"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    parse(values)
+    parse_invocation(values)
 }
 
-/// Parses Unicode arguments excluding the executable name.
+/// Parses the original command grammar. For extensions use [`parse_invocation`].
 pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, TgsError> {
-    let mut values: Vec<String> = arguments.into_iter().collect();
-    if contains_standalone_flag(&values, &["-h", "--help"]) {
-        return Ok(crate::help::for_arguments(&values).map_or(Command::Help, Command::HelpFor));
+    parse_invocation(arguments)?.into_command()
+}
+
+/// Parses all CLI features from Unicode arguments excluding the executable name.
+pub fn parse_invocation(
+    arguments: impl IntoIterator<Item = String>,
+) -> Result<Invocation, TgsError> {
+    let values: Vec<String> = arguments.into_iter().collect();
+    if standalone_options(&values).any(|(flag, _)| matches!(flag, "-h" | "--help")) {
+        return Ok(Invocation::Command(
+            crate::help::for_arguments(&values).map_or(Command::Help, Command::HelpFor),
+        ));
     }
-    if contains_standalone_flag(&values, &["-V", "--version"]) {
-        return Ok(Command::Version);
+    if standalone_options(&values).any(|(flag, _)| matches!(flag, "-V" | "--version")) {
+        return Ok(Invocation::Command(Command::Version));
     }
     if matches!(values.first().map(String::as_str), Some("setup" | "status")) {
         return parse_onboarding(&values);
     }
     if values.first().map(String::as_str) == Some("config") {
-        values.remove(0);
-        return parse_config(&values).map(Command::Config);
+        return parse_config(&values[1..]);
     }
     if values.first().map(String::as_str) == Some("bot") {
-        values.remove(0);
-        return parse_bot(&values).map(Command::Bot);
+        return parse_bot(&values[1..]).map(|bot| Invocation::Command(Command::Bot(bot)));
     }
-    if values.first().map(String::as_str) == Some("send") {
-        values.remove(0);
-    }
-    parse_send(&values).map(Command::Send)
+    let explicit = values.first().is_some_and(|v| v == "send");
+    parse_send(&values[usize::from(explicit)..], explicit)
 }
 
-fn contains_standalone_flag(values: &[String], flags: &[&str]) -> bool {
-    let mut index = 0;
-    while index < values.len() {
-        let value = values[index].as_str();
-        if value == "--" {
-            return false;
-        }
-        if flags.contains(&value) {
-            return true;
-        }
-        index += if OPTIONS_WITH_VALUES.contains(&value) {
-            2
-        } else {
-            1
-        };
-    }
-    false
-}
-
-fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
+fn parse_onboarding(values: &[String]) -> Result<Invocation, TgsError> {
     let setup = values.first().is_some_and(|v| v == "setup");
     let mut args = SetupArgs::default();
+    let mut keyring = false;
     let mut output = OutputMode::Text;
-    let mut index = 1;
-    while index < values.len() {
-        match values[index].as_str() {
+    let mut cursor = values.iter();
+    let _command = cursor.next();
+    while let Some(value) = cursor.next() {
+        match value.as_str() {
             "--" => {
-                let remaining = &values[index + 1..];
+                let remaining = cursor.as_slice();
                 if remaining.len() > 1 || (args.profile.is_some() && !remaining.is_empty()) {
                     return Err(TgsError::usage("specify only one profile"));
                 }
                 args.profile = args.profile.or_else(|| remaining.first().cloned());
                 break;
             }
-            "--config" => args.config = Some(next_value(values, &mut index, "--config")?.into()),
+            "--config" => args.config = Some(next_value(&mut cursor, "--config")?.into()),
             "--profile" => {
                 if args.profile.is_some() {
                     return Err(TgsError::usage("specify only one profile"));
                 }
-                args.profile = Some(next_value(values, &mut index, "--profile")?);
+                args.profile = Some(next_value(&mut cursor, "--profile")?);
             }
-            "--chat-id" if setup => {
-                args.chat_id = Some(next_value(values, &mut index, "--chat-id")?)
-            }
+            "--chat-id" if setup => args.chat_id = Some(next_value(&mut cursor, "--chat-id")?),
             "--group" if setup => args.group = true,
+            "--keyring" if setup => keyring = true,
             "--qr" if setup => args.qr = true,
             "--output" if !setup => {
-                output = match next_value(values, &mut index, "--output")?.as_str() {
+                output = match next_value(&mut cursor, "--output")?.as_str() {
                     "text" => OutputMode::Text,
                     "json" => OutputMode::Json,
                     _ => return Err(TgsError::usage("status output must be text or json")),
@@ -374,7 +413,6 @@ fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
                 args.profile = Some(value.to_owned());
             }
         }
-        index += 1;
     }
     if let Some(profile) = args.profile.as_deref() {
         crate::config::validate_profile_name(profile)?;
@@ -388,14 +426,70 @@ fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
             "--chat-id cannot be combined with --group or --qr",
         ));
     }
-    if setup {
-        Ok(Command::Setup(args))
+    if keyring {
+        Ok(Invocation::KeyringSetup(args))
+    } else if setup {
+        Ok(Invocation::Command(Command::Setup(args)))
     } else {
-        Ok(Command::Status(StatusArgs {
+        Ok(Invocation::Command(Command::Status(StatusArgs {
             profile: args.profile,
             config: args.config,
             output,
-        }))
+        })))
+    }
+}
+
+// Both profile command families use the same flags and positional grammar.
+struct ProfileOptions {
+    config: Option<PathBuf>,
+    positional: Vec<String>,
+    chat_id: Option<String>,
+    token_stdin: bool,
+}
+
+fn profile_options(values: &[String]) -> Result<ProfileOptions, TgsError> {
+    let mut config = None;
+    let mut positional = Vec::new();
+    let mut chat_id = None;
+    let mut token_stdin = false;
+    let mut cursor = values.iter();
+    while let Some(value) = cursor.next() {
+        match value.as_str() {
+            "--" => {
+                positional.extend(cursor.cloned());
+                break;
+            }
+            "--config" => config = Some(next_value(&mut cursor, "--config")?.into()),
+            "--chat-id" => chat_id = Some(next_value(&mut cursor, "--chat-id")?),
+            "--token-stdin" => token_stdin = true,
+            value if value.starts_with('-') => {
+                return Err(TgsError::usage("unknown option; use --help"));
+            }
+            value => positional.push(value.to_owned()),
+        }
+    }
+
+    validate_config_path(config.as_deref())?;
+    if let Some(value) = chat_id.as_deref() {
+        crate::config::validate_chat_id(value)?;
+    }
+    for profile in &positional {
+        crate::config::validate_profile_name(profile)?;
+    }
+    Ok(ProfileOptions {
+        config,
+        positional,
+        chat_id,
+        token_stdin,
+    })
+}
+
+fn one_profile(positional: &[String], command: &str) -> Result<String, TgsError> {
+    match positional {
+        [name] => Ok(name.clone()),
+        _ => Err(TgsError::usage(format!(
+            "{command} requires exactly one profile name"
+        ))),
     }
 }
 
@@ -403,37 +497,12 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
     let action_name = values
         .first()
         .ok_or_else(|| TgsError::usage("missing bot command; use `tgs --help`"))?;
-    let mut config = None;
-    let mut positional = Vec::new();
-    let mut chat_id = None;
-    let mut token_stdin = false;
-    let mut index = 1;
-    while index < values.len() {
-        match values[index].as_str() {
-            "--" => {
-                positional.extend(values[index + 1..].iter().cloned());
-                break;
-            }
-            "--config" => config = Some(next_value(values, &mut index, "--config")?.into()),
-            "--chat-id" => chat_id = Some(next_value(values, &mut index, "--chat-id")?),
-            "--token-stdin" => token_stdin = true,
-            value if value.starts_with('-') => {
-                return Err(TgsError::usage("unknown option; use --help"));
-            }
-            value => positional.push(value.to_owned()),
-        }
-        index += 1;
-    }
-
-    let one_profile = |command: &str| -> Result<String, TgsError> {
-        if positional.len() != 1 {
-            return Err(TgsError::usage(format!(
-                "bot {command} requires exactly one profile name"
-            )));
-        }
-        crate::config::validate_profile_name(&positional[0])?;
-        Ok(positional[0].clone())
-    };
+    let ProfileOptions {
+        config,
+        positional,
+        chat_id,
+        token_stdin,
+    } = profile_options(&values[1..])?;
     let no_input_flags = |command: &str| -> Result<(), TgsError> {
         if chat_id.is_some() || token_stdin {
             Err(TgsError::usage(format!(
@@ -444,10 +513,6 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
         }
     };
 
-    if let Some(value) = chat_id.as_deref() {
-        crate::config::validate_chat_id(value)?;
-    }
-
     let action = match action_name.as_str() {
         "create" => {
             if token_stdin {
@@ -456,18 +521,18 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
                 ));
             }
             BotAction::Create {
-                profile: one_profile("create")?,
+                profile: one_profile(&positional, "bot create")?,
                 chat_id,
             }
         }
         "add" => BotAction::Add {
-            profile: one_profile("add")?,
+            profile: one_profile(&positional, "bot add")?,
             chat_id,
             token_stdin,
         },
         "list" => {
             no_input_flags("list")?;
-            ensure_no_bot_positionals(&positional, "list")?;
+            ensure_no_positionals(&positional, "bot list")?;
             BotAction::List
         }
         "info" | "chats" => {
@@ -476,9 +541,6 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
                 return Err(TgsError::usage(format!(
                     "bot {action_name} accepts at most one profile"
                 )));
-            }
-            if let Some(profile) = positional.first() {
-                crate::config::validate_profile_name(profile)?;
             }
             if action_name == "info" {
                 BotAction::Info {
@@ -493,81 +555,92 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
         "use" => {
             no_input_flags("use")?;
             BotAction::Use {
-                profile: one_profile("use")?,
+                profile: one_profile(&positional, "bot use")?,
             }
         }
         "remove" => {
             no_input_flags("remove")?;
             BotAction::Remove {
-                profile: one_profile("remove")?,
+                profile: one_profile(&positional, "bot remove")?,
             }
         }
         _ => return Err(TgsError::usage("unknown bot command; use --help")),
     };
-    validate_config_path(config.as_deref())?;
     Ok(BotArgs { config, action })
 }
 
-fn parse_send(values: &[String]) -> Result<SendArgs, TgsError> {
+fn parse_send(values: &[String], explicit: bool) -> Result<Invocation, TgsError> {
     let mut result = SendArgs::default();
+    let mut attachment = None;
     let mut positional = Vec::new();
-    let mut index = 0;
-    let mut options = true;
-    while index < values.len() {
-        let value = &values[index];
-        if options && value == "--" {
-            options = false;
-            index += 1;
-            continue;
+    let mut cursor = values.iter();
+    while let Some(value) = cursor.next() {
+        if value == "--" {
+            positional.extend(cursor.cloned());
+            break;
         }
-        if !options || !value.starts_with('-') || value == "-" {
+        if !value.starts_with('-') || value == "-" {
+            if !explicit
+                && positional.is_empty()
+                && matches!(
+                    value.as_str(),
+                    "bot" | "config" | "setup" | "send" | "status"
+                )
+            {
+                return Err(TgsError::usage(
+                    "put the command before its options, or use --message or -- for literal text",
+                ));
+            }
             positional.push(value.clone());
-            index += 1;
             continue;
         }
         match value.as_str() {
             "-h" | "--help" => return Err(TgsError::usage("use `tgs --help` for usage")),
             "-m" | "--message" => {
-                let text = next_value(values, &mut index, value)?;
+                let text = next_value(&mut cursor, value)?;
                 set_source(&mut result.source, MessageSource::Message(text))?;
             }
             "-f" | "--file" => {
-                let path = next_value(values, &mut index, value)?;
+                let path = next_value(&mut cursor, value)?;
                 set_source(&mut result.source, MessageSource::File(path.into()))?;
             }
-            "--profile" => result.profile = Some(next_value(values, &mut index, value)?),
-            "--chat-id" => result.chat_id = Some(next_value(values, &mut index, value)?),
-            "--config" => result.config = Some(next_value(values, &mut index, value)?.into()),
-            "--source" => result.label_source = Some(next_value(values, &mut index, value)?),
-            "--device" => result.device = Some(next_value(values, &mut index, value)?),
+            "--attach" => {
+                let path = next_value(&mut cursor, value)?;
+                if path.is_empty() || attachment.is_some() {
+                    return Err(TgsError::usage("provide one attachment path"));
+                }
+                attachment = Some(path.into());
+            }
+            "--profile" => result.profile = Some(next_value(&mut cursor, value)?),
+            "--chat-id" => result.chat_id = Some(next_value(&mut cursor, value)?),
+            "--config" => result.config = Some(next_value(&mut cursor, value)?.into()),
+            "--source" => result.label_source = Some(next_value(&mut cursor, value)?),
+            "--device" => result.device = Some(next_value(&mut cursor, value)?),
             "--no-label" => result.no_label = true,
             "--parse-mode" => {
-                result.parse_mode = next_value(values, &mut index, value)?.parse()?;
+                result.parse_mode = next_value(&mut cursor, value)?.parse()?;
             }
             "--silent" => result.silent = true,
             "--no-preview" => result.no_preview = true,
             "--protect" => result.protect = true,
             "--topic" => {
-                result.topic = Some(parse_number(
-                    &next_value(values, &mut index, value)?,
-                    value,
-                )?);
+                result.topic = Some(parse_number(&next_value(&mut cursor, value)?, value)?);
                 if result.topic.is_some_and(|topic| topic <= 0) {
                     return Err(TgsError::usage("--topic must be greater than zero"));
                 }
             }
             "--timeout" => {
-                result.timeout = parse_number(&next_value(values, &mut index, value)?, value)?;
+                result.timeout = parse_number(&next_value(&mut cursor, value)?, value)?;
                 crate::telegram::validate_timeout(result.timeout)?;
             }
             "--max-chunks" => {
-                result.max_chunks = parse_number(&next_value(values, &mut index, value)?, value)?;
+                result.max_chunks = parse_number(&next_value(&mut cursor, value)?, value)?;
                 if result.max_chunks == 0 {
                     return Err(TgsError::usage("--max-chunks must be greater than zero"));
                 }
             }
             "--output" => {
-                result.output = match next_value(values, &mut index, value)?.as_str() {
+                result.output = match next_value(&mut cursor, value)?.as_str() {
                     "silent" => OutputMode::Silent,
                     "text" => OutputMode::Text,
                     "json" => OutputMode::Json,
@@ -581,7 +654,6 @@ fn parse_send(values: &[String]) -> Result<SendArgs, TgsError> {
             "--verbose" => result.output = OutputMode::Text,
             _ => return Err(TgsError::usage("unknown option; use --help")),
         }
-        index += 1;
     }
     if !positional.is_empty() {
         set_source(
@@ -607,44 +679,22 @@ fn parse_send(values: &[String]) -> Result<SendArgs, TgsError> {
         crate::config::validate_chat_id(chat_id)?;
     }
     validate_config_path(result.config.as_deref())?;
-    Ok(result)
+    Ok(match attachment {
+        Some(path) => Invocation::Document(result, path),
+        None => Invocation::Command(Command::Send(result)),
+    })
 }
 
-fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
+fn parse_config(values: &[String]) -> Result<Invocation, TgsError> {
     let action_name = values
         .first()
         .ok_or_else(|| TgsError::usage("missing config command; use `tgs --help`"))?;
-    let mut config = None;
-    let mut positional = Vec::new();
-    let mut chat_id = None;
-    let mut token_stdin = false;
-    let mut index = 1;
-    while index < values.len() {
-        match values[index].as_str() {
-            "--" => {
-                positional.extend(values[index + 1..].iter().cloned());
-                break;
-            }
-            "--config" => config = Some(next_value(values, &mut index, "--config")?.into()),
-            "--chat-id" => chat_id = Some(next_value(values, &mut index, "--chat-id")?),
-            "--token-stdin" => token_stdin = true,
-            value if value.starts_with('-') => {
-                return Err(TgsError::usage("unknown option; use --help"));
-            }
-            value => positional.push(value.to_owned()),
-        }
-        index += 1;
-    }
-
-    let one_profile = |command: &str| -> Result<String, TgsError> {
-        if positional.len() != 1 {
-            return Err(TgsError::usage(format!(
-                "config {command} requires exactly one profile name"
-            )));
-        }
-        crate::config::validate_profile_name(&positional[0])?;
-        Ok(positional[0].clone())
-    };
+    let ProfileOptions {
+        config,
+        positional,
+        chat_id,
+        token_stdin,
+    } = profile_options(&values[1..])?;
     let no_set_flags = || -> Result<(), TgsError> {
         if chat_id.is_some() || token_stdin {
             Err(TgsError::usage(
@@ -654,10 +704,6 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
             Ok(())
         }
     };
-
-    if let Some(value) = chat_id.as_deref() {
-        crate::config::validate_chat_id(value)?;
-    }
 
     let action = match action_name.as_str() {
         "init" => {
@@ -673,22 +719,19 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
             ConfigAction::Init { profile }
         }
         "set" => ConfigAction::Set {
-            profile: one_profile("set")?,
+            profile: one_profile(&positional, "config set")?,
             chat_id,
             token_stdin,
         },
         "list" => {
             no_set_flags()?;
-            ensure_no_positionals(&positional, "list")?;
+            ensure_no_positionals(&positional, "config list")?;
             ConfigAction::List
         }
         "show" => {
             no_set_flags()?;
             if positional.len() > 1 {
                 return Err(TgsError::usage("config show accepts at most one profile"));
-            }
-            if let Some(profile) = positional.first() {
-                crate::config::validate_profile_name(profile)?;
             }
             ConfigAction::Show {
                 profile: positional.first().cloned(),
@@ -697,26 +740,46 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
         "use" => {
             no_set_flags()?;
             ConfigAction::Use {
-                profile: one_profile("use")?,
+                profile: one_profile(&positional, "config use")?,
             }
         }
         "remove" => {
             no_set_flags()?;
             ConfigAction::Remove {
-                profile: one_profile("remove")?,
+                profile: one_profile(&positional, "config remove")?,
             }
+        }
+        "cleanup" => {
+            no_set_flags()?;
+            let [handle] = positional.as_slice() else {
+                return Err(TgsError::usage("config cleanup requires one cleanup code"));
+            };
+            crate::config::validate_handle(handle)?;
+            return Ok(Invocation::Cleanup {
+                config,
+                handle: handle.clone(),
+            });
+        }
+        "secure" => {
+            no_set_flags()?;
+            return Ok(Invocation::SecureProfile {
+                config,
+                profile: one_profile(&positional, "config secure")?,
+            });
         }
         "path" => {
             no_set_flags()?;
-            ensure_no_positionals(&positional, "path")?;
+            ensure_no_positionals(&positional, "config path")?;
             ConfigAction::Path
         }
         _ => {
             return Err(TgsError::usage("unknown config command; use --help"));
         }
     };
-    validate_config_path(config.as_deref())?;
-    Ok(ConfigArgs { config, action })
+    Ok(Invocation::Command(Command::Config(ConfigArgs {
+        config,
+        action,
+    })))
 }
 
 fn validate_config_path(path: Option<&std::path::Path>) -> Result<(), TgsError> {
@@ -727,10 +790,9 @@ fn validate_config_path(path: Option<&std::path::Path>) -> Result<(), TgsError> 
     }
 }
 
-fn next_value(values: &[String], index: &mut usize, option: &str) -> Result<String, TgsError> {
-    *index += 1;
-    values
-        .get(*index)
+fn next_value(cursor: &mut std::slice::Iter<'_, String>, option: &str) -> Result<String, TgsError> {
+    cursor
+        .next()
         .cloned()
         .ok_or_else(|| TgsError::usage(format!("missing value for {option}")))
 }
@@ -754,17 +816,7 @@ fn ensure_no_positionals(values: &[String], command: &str) -> Result<(), TgsErro
         Ok(())
     } else {
         Err(TgsError::usage(format!(
-            "config {command} does not accept arguments"
-        )))
-    }
-}
-
-fn ensure_no_bot_positionals(values: &[String], command: &str) -> Result<(), TgsError> {
-    if values.is_empty() {
-        Ok(())
-    } else {
-        Err(TgsError::usage(format!(
-            "bot {command} does not accept arguments"
+            "{command} does not accept arguments"
         )))
     }
 }
@@ -775,6 +827,29 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn attachment_paths_and_literal_text_are_never_standalone_flags() {
+        for path in ["--help", "--version", "--output", "--"] {
+            let Invocation::Document(send, file) =
+                parse_invocation(args(&["--attach", path, "--", "--help"])).expect("send")
+            else {
+                panic!("unexpected command");
+            };
+            assert_eq!(file, std::path::Path::new(path));
+            assert_eq!(
+                send.source,
+                Some(MessageSource::Positional("--help".into()))
+            );
+        }
+        let native = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!wants_json_errors(&native(&[
+            "--attach", "--output", "json"
+        ])));
+        assert!(wants_json_errors(&native(&[
+            "--attach", "--", "--output", "json"
+        ])));
     }
 
     #[test]
@@ -938,6 +1013,33 @@ mod tests {
             assert_eq!(error.exit_code(), 2);
             assert!(!error.message().contains("PRIVATE_VALUE"));
         }
+    }
+
+    #[test]
+    fn commands_after_options_never_turn_into_accidental_messages() {
+        for command in ["config", "setup", "status", "send", "bot"] {
+            let error = parse(args(&["--config", "local", command])).expect_err("ambiguous");
+            assert_eq!(error.exit_code(), 2);
+            for input in [
+                vec!["send", "--config", "local", command],
+                vec!["--config", "local", "--", command],
+                vec!["--config", "local", "--message", command],
+            ] {
+                assert!(matches!(parse(args(&input)), Ok(Command::Send(_))));
+            }
+        }
+        assert!(
+            parse(args(&[
+                "--config",
+                "local",
+                "config",
+                "set",
+                "ops",
+                "--chat-id",
+                "9"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

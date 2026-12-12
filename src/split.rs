@@ -98,19 +98,12 @@ fn prepare(
             ));
         }
         validate_text(message)?;
-        // A body made entirely of words and spaces has no markup to collapse.
-        // Reject that common overflow locally even when the label is escaped.
         let literal = if prefix.is_empty() {
             message.trim()
         } else {
             message.trim_end()
         };
-        if literal.len() > capacity
-            && literal.chars().all(|c| c.is_alphanumeric() || c == ' ')
-            && literal.chars().count() > capacity
-        {
-            return Err(TgsError::usage("formatted message exceeds 4096 characters"));
-        }
+        validate_literal(literal, mode, capacity)?;
         // Telegram parses HTML/Markdown before applying its 4096-character
         // limit. Splitting here could break an entity or its markup.
         return Ok(vec![format!("{prefix}{message}")]);
@@ -144,6 +137,38 @@ fn prepare(
         .into_iter()
         .map(|body| format!("{prefix}{body}"))
         .collect())
+}
+
+// No markup can collapse these literal bodies. Leave actual entity parsing
+// to Telegram so expanded source and long URLs remain valid.
+fn validate_literal(text: &str, mode: ParseMode, capacity: usize) -> Result<(), TgsError> {
+    let markup = match mode {
+        ParseMode::Plain => false,
+        ParseMode::Html => text.contains(['<', '&']),
+        ParseMode::MarkdownV2 => text.contains(['\\', '_', '*', '[', '~', '`', '>', '|']),
+    };
+    if !markup && text.chars().count() > capacity {
+        return Err(TgsError::usage("formatted message exceeds 4096 characters"));
+    }
+    Ok(())
+}
+
+/// Validate already prepared chunks without changing their boundaries.
+pub(crate) fn validate_chunk(text: &str, mode: ParseMode) -> Result<(), TgsError> {
+    validate_text(text)?;
+    if mode == ParseMode::Plain {
+        if text.chars().count() > TELEGRAM_TEXT_LIMIT {
+            return Err(TgsError::usage("plain text chunk exceeds 4096 characters"));
+        }
+    } else {
+        if text.len() > mode.input_limit(1) {
+            return Err(TgsError::usage(
+                "formatted source exceeds the 32 KiB input limit",
+            ));
+        }
+        validate_literal(text.trim(), mode, TELEGRAM_TEXT_LIMIT)?;
+    }
+    Ok(())
 }
 
 /// Rejects non-text input before delivery; tabs and line endings remain supported.

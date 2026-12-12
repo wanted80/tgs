@@ -59,11 +59,29 @@ impl GuidedSender {
         &self.chat
     }
 
+    /// Uploads a document with an optional plain caption to the inspected chat.
+    pub fn send_document(
+        &self,
+        path: &std::path::Path,
+        caption: &str,
+        client: &TelegramClient,
+    ) -> Result<SuccessReport, TgsError> {
+        crate::deliver_message(
+            &SendArgs::default(),
+            caption,
+            Some(path),
+            &self.credentials,
+            self.label.as_ref(),
+            client,
+        )
+    }
+
     /// Sends plain text to the inspected chat using the standard delivery rules.
     pub fn send(&self, message: &str, client: &TelegramClient) -> Result<SuccessReport, TgsError> {
         crate::deliver_message(
             &SendArgs::default(),
             message,
+            None,
             &self.credentials,
             self.label.as_ref(),
             client,

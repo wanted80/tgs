@@ -31,6 +31,7 @@ pub struct TgsError {
     message: String,
     delivered_message_ids: Vec<i64>,
     delivery_unknown: bool,
+    configuration_committed: bool,
 }
 
 impl TgsError {
@@ -86,7 +87,22 @@ impl TgsError {
             message: message.into(),
             delivered_message_ids: Vec::new(),
             delivery_unknown: false,
+            configuration_committed: false,
         }
+    }
+
+    pub(crate) fn cleanup_pending(handle: &str) -> Self {
+        let mut warning = Self::config(format!(
+            "Configuration saved. A retired credential remains in the OS keyring. Unlock it and run `tgs config cleanup {handle}` with the same configuration path."
+        ));
+        warning.configuration_committed = true;
+        warning
+    }
+
+    /// True if the profile change is already on disk and only keyring cleanup
+    /// failed. Refresh the configuration instead of repeating the mutation.
+    pub fn configuration_committed(&self) -> bool {
+        self.configuration_committed
     }
 
     /// Marks the current part as possibly accepted without a usable receipt.

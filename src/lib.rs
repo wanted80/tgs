@@ -137,7 +137,19 @@ pub fn send_message_with_base(
     environment: &Environment,
     api_base: &str,
 ) -> Result<SuccessReport, TgsError> {
-    split::validate_text(message)?;
+    send_with_base(args, message, None, environment, api_base)
+}
+
+fn send_with_base(
+    args: &SendArgs,
+    message: &str,
+    attachment: Option<&std::path::Path>,
+    environment: &Environment,
+    api_base: &str,
+) -> Result<SuccessReport, TgsError> {
+    if attachment.is_none() || !message.is_empty() {
+        split::validate_text(message)?;
+    }
     telegram::validate_timeout(args.timeout)?;
     if args.max_chunks == 0 {
         return Err(TgsError::usage("--max-chunks must be greater than zero"));
@@ -155,21 +167,25 @@ pub fn send_message_with_base(
     let credentials = resolve_credentials(args, environment)?;
     let label = resolve_label(args, environment)?;
     let client = TelegramClient::new(api_base, args.timeout)?;
-    deliver_message(args, message, &credentials, label.as_ref(), &client)
+    deliver_message(
+        args,
+        message,
+        attachment,
+        &credentials,
+        label.as_ref(),
+        &client,
+    )
 }
 
 // The menu keeps this snapshot from the destination preview through delivery.
 fn deliver_message(
     args: &SendArgs,
     message: &str,
+    attachment: Option<&std::path::Path>,
     credentials: &Credentials,
     label: Option<&MessageLabel>,
     client: &TelegramClient,
 ) -> Result<SuccessReport, TgsError> {
-    let chunks = match label {
-        Some(label) => label.prepare_message(message, args.parse_mode, args.max_chunks)?,
-        None => split::prepare_message(message, args.parse_mode, args.max_chunks)?,
-    };
     let options = SendOptions {
         parse_mode: args.parse_mode,
         disable_notification: args.silent,
@@ -177,12 +193,42 @@ fn deliver_message(
         protect_content: args.protect,
         message_thread_id: args.topic,
     };
-    let message_ids = client.send_chunks(
-        &credentials.token,
-        &credentials.destination,
-        &chunks,
-        &options,
-    )?;
+    let prepare = |limit| match label {
+        Some(label) => label.prepare_message(message, args.parse_mode, limit),
+        None => split::prepare_message(message, args.parse_mode, limit),
+    };
+    let message_ids = if let Some(path) = attachment {
+        if args.parse_mode != split::ParseMode::Plain {
+            return Err(TgsError::usage("attachments require plain text"));
+        }
+        let caption = if message.is_empty() {
+            String::new()
+        } else {
+            prepare(1)?
+                .pop()
+                .ok_or_else(|| TgsError::usage("missing caption"))?
+        };
+        if caption.chars().count() > 1024 {
+            return Err(TgsError::usage(
+                "caption exceeds 1024 characters including the label",
+            ));
+        }
+        let document = input::Document::read(path)?;
+        vec![client.send_document(
+            &credentials.token,
+            &credentials.destination,
+            &document,
+            &caption,
+            &options,
+        )?]
+    } else {
+        client.send_chunks(
+            &credentials.token,
+            &credentials.destination,
+            &prepare(args.max_chunks)?,
+            &options,
+        )?
+    };
 
     Ok(SuccessReport::new(
         &credentials.profile,
@@ -235,14 +281,14 @@ fn connection_state(
         None => environment.get("TGS_CHAT_ID")?,
     };
     let requested = environment.requested_profile(args.profile.as_deref())?;
-    let (config, config_source) =
-        match config::config_location(args.config.as_deref(), environment)? {
-            Some((path, source)) => (Config::load_optional(&path)?, source),
-            None if env_token.is_some() && destination_override.is_some() => {
-                (Config::default(), "none (environment-only)")
-            }
-            None => return Err(config::missing_config_root()),
-        };
+    let location = config::config_location(args.config.as_deref(), environment)?;
+    let (config, config_source) = match &location {
+        Some((path, source)) => (Config::load_optional(path)?, *source),
+        None if env_token.is_some() && destination_override.is_some() => {
+            (Config::default(), "none (environment-only)")
+        }
+        None => return Err(config::missing_config_root()),
+    };
     let Some(name) = config
         .selected_name(requested)?
         .or_else(|| env_token.map(|_| "default"))
@@ -250,13 +296,15 @@ fn connection_state(
         return Ok(ConnectionState::NeedsSetup("no bot configured"));
     };
     let profile = config.profiles.get(name);
-    let Some(token) = env_token
-        .or_else(|| profile.map(|p| p.token.as_str()))
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(ConnectionState::NeedsSetup("selected profile has no token"));
+    let token = match (env_token, profile, &location) {
+        (Some(value), _, _) => value.to_owned(),
+        (None, Some(profile), Some((path, _))) => profile.saved_token(path)?,
+        _ => String::new(),
     };
-    config::validate_token(token)
+    if token.is_empty() {
+        return Ok(ConnectionState::NeedsSetup("selected profile has no token"));
+    }
+    config::validate_token(&token)
         .map_err(|_| TgsError::config("resolved Telegram token has an invalid format"))?;
     let Some(destination) = destination_override
         .or_else(|| profile.and_then(|p| p.chat_id.as_deref()))
@@ -270,7 +318,7 @@ fn connection_state(
         .map_err(|_| TgsError::config("resolved chat ID has an invalid format"))?;
     Ok(ConnectionState::Ready(Credentials {
         profile: name.to_owned(),
-        token: token.to_owned(),
+        token,
         destination: destination.to_owned(),
         sources: CredentialSources {
             config: config_source,
@@ -287,6 +335,8 @@ fn connection_state(
             },
             token: if env_token.is_some() {
                 "TGS_TOKEN"
+            } else if profile.is_some_and(config::Profile::uses_keyring) {
+                "OS keyring"
             } else {
                 "saved profile"
             },

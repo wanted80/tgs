@@ -21,6 +21,16 @@ pub fn execute(
     io: &mut impl Console,
     api_base: &str,
 ) -> Result<(), TgsError> {
+    execute_with_storage(args, false, environment, io, api_base)
+}
+
+pub(crate) fn execute_with_storage(
+    args: &SetupArgs,
+    keyring: bool,
+    environment: &Environment,
+    io: &mut impl Console,
+    api_base: &str,
+) -> Result<(), TgsError> {
     if !io.is_interactive() {
         return Err(TgsError::usage(
             "run `tgs setup` in a terminal; for automation use `tgs bot add PROFILE --token-stdin --chat-id ID`",
@@ -50,6 +60,7 @@ pub fn execute(
         crate::config::validate_chat_id(chat)?;
     }
     let existing = initial.profiles.get(&name);
+    let secure = keyring || existing.is_some_and(Profile::uses_keyring);
     write_line(
         io,
         &format!("Set up Telegram notifications for profile `{name}`."),
@@ -57,17 +68,18 @@ pub fn execute(
 
     let token = if let Some(token) = environment.get("TGS_TOKEN")? {
         crate::config::validate_token(token)?;
-        if !confirm(
-            io,
-            "Use TGS_TOKEN and save it in the local configuration? [y/N] ",
-            false,
-        )? {
+        let prompt = if secure {
+            "Use TGS_TOKEN and save it in the OS keyring? [y/N] "
+        } else {
+            "Use TGS_TOKEN and save it in the local configuration file? [y/N] "
+        };
+        if !confirm(io, prompt, false)? {
             return canceled();
         }
         token.to_owned()
     } else if let Some(profile) = existing.filter(|profile| !profile.token.is_empty()) {
         if confirm(io, "Reuse this profile's saved bot token? [Y/n] ", true)? {
-            profile.token.clone()
+            profile.saved_token(&path)?
         } else {
             new_token(io)?
         }
@@ -107,13 +119,18 @@ pub fn execute(
     if !confirm(io, "Save this bot and destination? [y/N] ", false)? {
         return canceled();
     }
-    let select_default = initial
-        .default_profile
-        .as_deref()
-        .is_none_or(|value| value == name)
-        || confirm(io, "Use this profile by default? [Y/n] ", true)?;
+    let select_default = default_for_setup(&initial, &name)
+        || confirm(io, "Use this profile by default? [y/N] ", false)?;
 
-    save_profile(&path, &initial, &name, &token, &chat, select_default)?;
+    save_profile(
+        &path,
+        &initial,
+        &name,
+        &token,
+        &chat,
+        select_default,
+        secure,
+    )?;
     let mut send_command = "tgs".to_owned();
     if args.config.is_some() {
         send_command.push_str(" --config PATH");
@@ -203,6 +220,15 @@ impl SetupTest {
     }
 }
 
+// Only the first profile or the current effective default can be selected
+// automatically. Changing an existing route requires explicit consent.
+fn default_for_setup(initial: &Config, name: &str) -> bool {
+    initial.profiles.is_empty()
+        || initial
+            .selected_name(None)
+            .is_ok_and(|current| current == Some(name))
+}
+
 fn save_profile(
     path: &std::path::Path,
     initial: &Config,
@@ -210,10 +236,11 @@ fn save_profile(
     token: &str,
     chat: &BotChat,
     select_default: bool,
+    secure: bool,
 ) -> Result<(), TgsError> {
     let mut config = initial.clone();
-    config.profiles.insert(
-        name.to_owned(),
+    config.insert_profile(
+        name,
         Profile {
             token: token.to_owned(),
             chat_id: Some(chat.id.to_string()),
@@ -222,7 +249,7 @@ fn save_profile(
     if select_default {
         config.default_profile = Some(name.to_owned());
     }
-    config.save_if_unchanged(path, initial)
+    config.save_change(path, initial, name, secure)
 }
 
 fn canceled<T>() -> Result<T, TgsError> {
@@ -424,6 +451,88 @@ enum DestinationStep {
     Confirm(BotChat),
 }
 
+/// A saved profile opened for editing. All edits, including removal, are
+/// conditional on the configuration still matching this snapshot.
+pub struct ProfileEdit {
+    path: std::path::PathBuf,
+    initial: Config,
+    name: String,
+}
+
+impl ProfileEdit {
+    /// Open a local profile without resolving any environment overrides.
+    pub fn load(environment: &Environment, name: &str) -> Result<Self, TgsError> {
+        crate::config::validate_profile_name(name)?;
+        let path = resolve_config_path(None, environment)?;
+        let initial = Config::load(&path)?;
+        if !initial.profiles.contains_key(name) {
+            return Err(TgsError::config("profile no longer exists"));
+        }
+        Ok(Self {
+            path,
+            initial,
+            name: name.into(),
+        })
+    }
+
+    /// The saved destination, if configured.
+    pub fn chat_id(&self) -> Option<&str> {
+        self.initial.profiles.get(&self.name)?.chat_id.as_deref()
+    }
+
+    /// A protected profile always stays protected.
+    pub fn uses_keyring(&self) -> bool {
+        self.initial
+            .profiles
+            .get(&self.name)
+            .is_some_and(Profile::uses_keyring)
+    }
+
+    /// Verify a replacement or reuse the saved token if the field is empty.
+    /// The caller still has to confirm and save the resulting destination.
+    pub fn verify(
+        &self,
+        replacement: String,
+        choice: DestinationChoice<'_>,
+        client: &TelegramClient,
+    ) -> Result<NewProfile, TgsError> {
+        if Config::load(&self.path)? != self.initial {
+            return Err(TgsError::config(
+                "configuration changed; reopen the profile",
+            ));
+        }
+        let token = if replacement.is_empty() {
+            self.initial
+                .profiles
+                .get(&self.name)
+                .ok_or_else(|| TgsError::config("profile no longer exists"))?
+                .saved_token(&self.path)?
+        } else {
+            replacement
+        };
+        NewProfile::verify(
+            self.path.clone(),
+            self.initial.clone(),
+            self.name.clone(),
+            token,
+            choice,
+            client,
+        )
+    }
+
+    /// The new default name and saved destination, if removal would select a
+    /// different profile. Uses the same snapshot as the conditional removal.
+    pub fn replacement_default(&self) -> Option<(&str, Option<&str>)> {
+        let name = self.initial.replacement_default(&self.name)?;
+        Some((name, self.initial.profiles.get(name)?.chat_id.as_deref()))
+    }
+
+    /// Remove only the local profile after explicit confirmation.
+    pub fn remove(&self) -> Result<(), TgsError> {
+        crate::config::remove_from_snapshot(&self.path, &self.initial, &self.name)
+    }
+}
+
 /// A verified bot and an unsaved profile. Dropping it cancels setup. The token
 /// and initial configuration stay private throughout pairing and confirmation.
 pub struct NewProfile {
@@ -433,6 +542,7 @@ pub struct NewProfile {
     token: String,
     bot_name: String,
     step: DestinationStep,
+    secure: bool,
 }
 
 impl NewProfile {
@@ -446,16 +556,27 @@ impl NewProfile {
         client: &TelegramClient,
     ) -> Result<Self, TgsError> {
         crate::config::validate_profile_name(&name)?;
-        crate::config::validate_token(&token)?;
-        if let DestinationChoice::Chat(id) = choice {
-            crate::config::validate_chat_id(id)?;
-        }
         let path = resolve_config_path(None, environment)?;
         let initial = Config::load_optional(&path)?;
         if initial.profiles.contains_key(&name) {
             return Err(TgsError::usage(
                 "choose a new profile name; this one already exists",
             ));
+        }
+        Self::verify(path, initial, name, token, choice, client)
+    }
+
+    fn verify(
+        path: std::path::PathBuf,
+        initial: Config,
+        name: String,
+        token: String,
+        choice: DestinationChoice<'_>,
+        client: &TelegramClient,
+    ) -> Result<Self, TgsError> {
+        crate::config::validate_token(&token)?;
+        if let DestinationChoice::Chat(id) = choice {
+            crate::config::validate_chat_id(id)?;
         }
         let identity = client.get_me(&token)?;
         let step = match choice {
@@ -478,7 +599,14 @@ impl NewProfile {
             token,
             bot_name: identity.display_name,
             step,
+            secure: false,
         })
+    }
+
+    /// Store the token in the OS keyring on confirmation.
+    pub fn with_keyring(mut self, enabled: bool) -> Self {
+        self.secure = enabled;
+        self
     }
 
     /// Verified display name of the bot being connected.
@@ -540,7 +668,8 @@ impl NewProfile {
             &self.name,
             &self.token,
             chat,
-            self.initial.default_profile.is_none(),
+            default_for_setup(&self.initial, &self.name),
+            self.secure,
         )?;
         Ok(chat)
     }

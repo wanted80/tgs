@@ -23,6 +23,7 @@ pub(crate) const OVERVIEW: &str = page!(
 
 EVERYDAY USE:
     tgs --verbose "Done"         Show a delivery summary
+    tgs --attach report.pdf      Upload one document
     tgs --file notification.txt  Send a UTF-8 text file
     command | tgs               Send piped output
     tgs --no-label "Hello"       Omit the automatic source and hostname label
@@ -47,8 +48,13 @@ const SEND: &str = page!(
 
 Choose one source: positional words, -m/--message TEXT, -f/--file PATH,
 or piped stdin when no source is specified. Use -- before option-like text.
+Put commands before options (tgs status --config PATH). Use --message or --
+to send literal command names after options.
 
 OPTIONS:
+    --attach PATH              Upload one file up to 50 MB. Explicit text is a
+                               plain caption (1024 characters including label).
+                               Without text, omit the caption and ignore stdin.
     --profile NAME              Profile [env: TGS_PROFILE; then saved default]
     --chat-id ID                Override destination [env: TGS_CHAT_ID]
     --config PATH              Configuration file [env: TGS_CONFIG]
@@ -85,6 +91,7 @@ OPTIONS:
     --profile NAME              Alternative to the positional profile
     --config PATH              Configuration file [env: TGS_CONFIG]
     --chat-id ID                Known destination; skips interactive discovery
+    --keyring                  Keep the bot token in the OS keyring
     --group                    Pair directly with a group
     --qr                       Show a private-chat QR link (group with --group)
 
@@ -142,6 +149,8 @@ const CONFIG: &str = page!(
 These commands do not contact Telegram. For normal onboarding, use tgs setup.
     init [PROFILE]              Create an empty profile (default name: default)
     set PROFILE                 Update a token and/or destination
+    secure PROFILE              Move or verify a token in the OS keyring
+    cleanup CODE                Retry a keyring cleanup warning
     list                        List saved profiles
     show [PROFILE]              Show saved metadata, never a token value
     use PROFILE                 Select the default profile
@@ -198,6 +207,14 @@ pub(crate) fn for_arguments(values: &[String]) -> Option<&'static str> {
         ("config", "set") => page!(
             "edit a saved profile",
             "USAGE:\n    tgs config set PROFILE [--chat-id ID] [--token-stdin] [--config PATH]\n\nUpdates a destination and/or token without contacting Telegram. With no\ndestination option, reads a hidden token; --token-stdin reads it from stdin.\nOmitted fields are preserved. Use -- before option-like profile names.\n"
+        ),
+        ("config", "cleanup") => page!(
+            "retry keyring cleanup",
+            "USAGE:\n    tgs config cleanup CODE [--config PATH]\n\nUse the code from the warning and the original configuration path.\nActive credentials are protected. Repeating a completed cleanup is safe.\n"
+        ),
+        ("config", "secure") => page!(
+            "protect a saved token",
+            "USAGE:\n    tgs config secure PROFILE [--config PATH]\n\nMove a saved token to the OS keyring or verify an existing keyring entry.\n"
         ),
         ("config", "show") => page!(
             "show saved profile metadata",

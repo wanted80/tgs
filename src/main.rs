@@ -14,11 +14,7 @@ fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let json_errors = !io::stderr().is_terminal() || cli::wants_json_errors(&arguments);
     let mut console = ProcessConsole;
-    let result =
-        tgs_cli::app::read_command(arguments, &mut console).and_then(|command| match command {
-            Some(command) => tgs_cli::app::execute(command, &Environment::capture(), &mut console),
-            None => Ok(()),
-        });
+    let result = tgs_cli::app::run(arguments, &Environment::capture(), &mut console);
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
