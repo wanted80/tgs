@@ -27,12 +27,12 @@ fn app_with_result(result: Result<Event, TgsError>) -> Desktop {
 fn first_launch_opens_setup_and_leaves_existing_profiles_selectable() {
     let mut app = app_with_result(Ok(Event::Preview(Preview::NeedsSetup("no bot configured"))));
     app.message.clear();
-    app.poll();
+    app.poll(&egui::Context::default());
     assert!(app.page == Page::Connect);
     assert_eq!(app.form.name, "default");
     let mut app = app_with_result(Ok(Event::Preview(Preview::NeedsSetup("missing token"))));
     app.profiles.push(("work".into(), false));
-    app.poll();
+    app.poll(&egui::Context::default());
     assert!(app.page == Page::Send);
     assert!(matches!(app.destination, DraftDestination::Unavailable));
 }
@@ -41,12 +41,12 @@ fn first_launch_opens_setup_and_leaves_existing_profiles_selectable() {
 fn delivery_keeps_the_draft_on_partial_failure_and_clears_it_on_success() {
     let error = TgsError::telegram("request failed").with_delivered(vec![12, 13]);
     let mut app = app_with_result(Err(error));
-    app.poll();
+    app.poll(&egui::Context::default());
     assert!(app.job.is_none());
     assert_eq!(app.message, "通知\nsecond line");
     assert!(app.notice.contains("Telegram received 2 parts"));
     let mut app = app_with_result(Ok(Event::Sent(SuccessReport::new("office", "7", vec![14]))));
-    app.poll();
+    app.poll(&egui::Context::default());
     assert!(app.message.is_empty());
     assert!(matches!(app.destination, DraftDestination::NextDraft));
     assert!(app.notice.contains("office"));
@@ -55,7 +55,7 @@ fn delivery_keeps_the_draft_on_partial_failure_and_clears_it_on_success() {
 #[test]
 fn new_draft_requests_a_fresh_preview_when_the_last_profile_is_gone() {
     let mut app = app_with_result(Ok(Event::Sent(SuccessReport::new("office", "7", vec![14]))));
-    app.poll();
+    app.poll(&egui::Context::default());
     let dir = std::env::temp_dir().join(format!("tgs-draft-preview-{}", std::process::id()));
     std::fs::create_dir(&dir).expect("isolated directory");
     let path = dir.join("config.json");
@@ -80,7 +80,7 @@ fn optional_setup_test_receipt_preserves_an_existing_draft() {
         "9",
         vec![15],
     ))));
-    app.poll();
+    app.poll(&egui::Context::default());
     assert_eq!(app.message, "通知\nsecond line");
     assert!(app.notice.contains("new-profile"));
 }
@@ -195,7 +195,7 @@ fn second_draft_keeps_focus_and_input_during_and_after_preview() {
 #[test]
 fn preview_failure_does_not_take_an_in_progress_draft_to_setup() {
     let mut app = app_with_result(Ok(Event::Preview(Preview::NeedsSetup("missing"))));
-    app.poll();
+    app.poll(&egui::Context::default());
     assert!(app.page == Page::Send);
     assert!(!app.message.is_empty());
     assert!(matches!(app.destination, DraftDestination::Unavailable));
@@ -206,11 +206,11 @@ fn file_only_draft_survives_failure_and_clears_after_delivery() {
     let mut app = app_with_result(Err(TgsError::telegram("upload failed")));
     app.message.clear();
     app.attachment = "report.txt".into();
-    app.poll();
+    app.poll(&egui::Context::default());
     assert!(app.has_draft());
     assert_eq!(app.attachment, "report.txt");
     app.job = app_with_result(Ok(Event::Sent(SuccessReport::new("work", "7", vec![2])))).job;
-    app.poll();
+    app.poll(&egui::Context::default());
     assert!(!app.has_draft());
 }
 
@@ -222,7 +222,7 @@ fn changing_an_unrelated_profile_preserves_the_draft_and_its_verified_recipient(
     let preview =
         GuidedSender::preview(Some("office"), &app.environment, &app.client).expect("preview");
     app.job = app_with_result(Ok(Event::Preview(preview))).job;
-    app.poll();
+    app.poll(&egui::Context::default());
     app.form.name = "home".into();
     app.invalidate_edited_destination();
     assert!(matches!(app.destination, DraftDestination::Ready(_)));
@@ -235,7 +235,7 @@ fn changing_an_unrelated_profile_preserves_the_draft_and_its_verified_recipient(
 #[test]
 fn leaving_a_removal_confirmation_clears_the_form_without_discarding_the_draft() {
     let mut app = app_with_result(Err(TgsError::telegram("unused")));
-    app.poll();
+    app.poll(&egui::Context::default());
     app.form.name = "office".into();
     app.form.confirm_remove = true;
     app.form.token = "harmless marker".into();
@@ -278,8 +278,13 @@ fn finish_job(app: &mut Desktop) {
         .result
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("operation completed");
-    app.job = app_with_result(result).job;
-    app.poll();
+    let (tx, rx) = mpsc::channel();
+    tx.send(result).expect("queue result");
+    app.job = Some(Job {
+        result: rx,
+        operation: job.operation,
+    });
+    app.poll(&egui::Context::default());
 }
 
 #[test]
@@ -296,7 +301,7 @@ fn profile_switch_preserves_a_draft_and_retry_sends_to_the_new_preview() {
     let preview =
         GuidedSender::preview(None, &app.environment, &app.client).expect("first preview");
     app.job = app_with_result(Ok(Event::Preview(preview))).job;
-    app.poll();
+    app.poll(&egui::Context::default());
     app.profiles.push(("office".into(), false));
     click(&mut app, &ctx, 0., "Active CLI profile");
     click(&mut app, &ctx, 1., "office");
@@ -333,7 +338,7 @@ fn cancelling_a_verified_profile_clears_the_token_and_never_saves() {
     ]);
     let mut app = app_with_result(Ok(Event::Preview(Preview::NeedsSetup("demo"))));
     app.message.clear();
-    app.poll();
+    app.poll(&egui::Context::default());
     let path = std::env::temp_dir()
         .join(format!("tgs-no-write-{}", std::process::id()))
         .join("config.json");
@@ -349,4 +354,48 @@ fn cancelling_a_verified_profile_clears_the_token_and_never_saves() {
     click(&mut app, &ctx, 1., "Cancel setup");
     assert!(app.setup.is_none() && app.form.token.is_empty());
     assert!(!path.exists());
+}
+
+#[test]
+fn cleared_draft_discards_late_preview_before_or_after_new_attachment() {
+    for start_early in [false, true] {
+        let ctx = egui::Context::default();
+        let server = support::server(vec![
+            ("200 OK", CHAT),
+            (
+                "200 OK",
+                r#"{"ok":true,"result":{"id":9,"type":"private","first_name":"New"}}"#,
+            ),
+        ]);
+        let mut app = app_with_result(Ok(Event::Sent(SuccessReport::new("office", "7", vec![2]))));
+        app.poll(&ctx);
+        local_profile(&mut app, &server.base);
+        app.message = "first draft".into();
+        app.draft_changed(&ctx);
+        // Keep the result queued while editing. Poll only at the chosen point.
+        app.message.clear();
+        app.draft_changed(&ctx);
+        if !start_early {
+            finish_job(&mut app);
+            assert!(matches!(app.destination, DraftDestination::NextDraft));
+        }
+        app.environment = Environment::from_values([
+            ("TGS_TOKEN".into(), format!("{:06}:{}", 0, "a".repeat(35))),
+            ("TGS_CHAT_ID".into(), "9".into()),
+        ]);
+        app.attachment = "second-draft.txt".into();
+        app.draft_changed(&ctx);
+        if start_early {
+            finish_job(&mut app);
+        }
+        assert!(matches!(app.destination, DraftDestination::Unavailable));
+        finish_job(&mut app);
+        assert!(
+            matches!(&app.destination, DraftDestination::Ready(sender) if sender.chat().id == 9)
+        );
+        assert_eq!(
+            *server.methods.lock().expect("methods"),
+            ["getChat", "getChat"]
+        );
+    }
 }

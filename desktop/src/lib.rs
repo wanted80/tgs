@@ -183,7 +183,7 @@ impl Desktop {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.job else { return };
         let result = match job.result.try_recv() {
             Ok(result) => result,
@@ -192,7 +192,17 @@ impl Desktop {
                 "Operation interrupted. Check the destination before sending again.",
             )),
         };
+        // An empty editor ends the draft even while getChat is in flight.
+        // Drain that job before starting another, discarding late failures too.
+        let obsolete = job.operation == Operation::Preview
+            && matches!(self.destination, DraftDestination::NextDraft);
         self.job = None;
+        if obsolete {
+            if self.has_draft() {
+                self.refresh(ctx);
+            }
+            return;
+        }
         match result {
             Ok(Event::Preview(Preview::Ready(sender))) => {
                 self.destination = DraftDestination::Ready(Arc::from(sender))
@@ -275,7 +285,7 @@ impl Desktop {
     fn draft_changed(&mut self, ctx: &egui::Context) {
         if !self.has_draft() {
             self.destination = DraftDestination::NextDraft;
-        } else if matches!(self.destination, DraftDestination::NextDraft) {
+        } else if self.job.is_none() && matches!(self.destination, DraftDestination::NextDraft) {
             self.refresh(ctx);
         }
     }
