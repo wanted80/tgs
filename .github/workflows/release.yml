@@ -214,25 +214,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$AUDITED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$AUDITED_REVISION" =~ ^[0-9a-f]{40}$ && "$GITHUB_WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
           repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           workflow=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
           jq -n --arg repo "$repo" --arg revision "$AUDITED_REVISION" \
             --arg tag "$RELEASE_TAG" --arg target "$TARGET" \
             --arg path "${workflow%@*}" --arg ref "$GITHUB_REF" --arg workflowSha "$GITHUB_WORKFLOW_SHA" \
+            --arg event "${GITHUB_EVENT_NAME:?}" --arg runner "${RUNNER_ENVIRONMENT:?}" \
+            --arg repoId "${GITHUB_REPOSITORY_ID:?}" --arg ownerId "${GITHUB_REPOSITORY_OWNER_ID:?}" \
             --arg invocation "$repo/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" '
             {
               buildDefinition: {
                 buildType: "https://actions.github.io/buildtypes/workflow/v1",
                 externalParameters: {
-                  workflow: {repository: $repo, path: $path, ref: $ref},
-                  tag: $tag, target: $target
+                  workflow: {repository: $repo, path: $path, ref: $ref}
                 },
-                internalParameters: {github: {workflow_sha: $workflowSha}},
-                resolvedDependencies: [{
-                  uri: ("git+" + $repo + "@refs/tags/" + $tag),
-                  digest: {gitCommit: $revision}
-                }]
+                internalParameters: {
+                  github: {
+                    event_name: $event,
+                    repository_id: $repoId,
+                    repository_owner_id: $ownerId,
+                    runner_environment: $runner
+                  },
+                  target: $target
+                },
+                resolvedDependencies: [
+                  {uri: ("git+" + $repo + "@" + $ref), digest: {gitCommit: $workflowSha}},
+                  {uri: ("git+" + $repo + "@refs/tags/" + $tag), digest: {gitCommit: $revision}}
+                ]
               },
               runDetails: {
                 builder: {id: ($repo + "/.github/workflows/release.yml@" + $ref)},
@@ -256,14 +265,19 @@ jobs:
           BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
         run: |
           set -euo pipefail
+          workflow_uri="git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY@$GITHUB_REF"
           source_uri="git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY@refs/tags/$RELEASE_TAG"
           for file in dist/tgs* tgs*-"$RELEASE_TAG-$TARGET".*; do
             gh attestation verify "$file" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --format json |
-              jq -se --arg uri "$source_uri" --arg revision "$AUDITED_REVISION" --arg target "$TARGET" '
+              jq -se --arg workflow "$workflow_uri" --arg workflowSha "$GITHUB_WORKFLOW_SHA" \
+                --arg uri "$source_uri" --arg revision "$AUDITED_REVISION" --arg target "$TARGET" '
                 any(.[][]; .verificationResult.statement.predicate.buildDefinition |
-                  .externalParameters.target == $target and
-                  .resolvedDependencies == [{uri: $uri, digest: {gitCommit: $revision}}])
+                  .internalParameters.target == $target and
+                  .resolvedDependencies == [
+                    {uri: $workflow, digest: {gitCommit: $workflowSha}},
+                    {uri: $uri, digest: {gitCommit: $revision}}
+                  ])
               ' > /dev/null
           done
       - name: Upload to the draft
