@@ -18,14 +18,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  publish:
+  preflight:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: crates-io
+    outputs:
+      revision: ${{ steps.review.outputs.revision }}
     env:
       RELEASE_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
     steps:
       - name: Require an immutable stable release
+        id: review
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
@@ -33,9 +35,26 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
           gh release view "$RELEASE_TAG" --json isImmutable,isDraft,isPrerelease \
             --jq '.isImmutable and (.isDraft | not) and (.isPrerelease | not)' | grep -Fx true
+          revision=$(gh api "repos/$GH_REPO/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+  audit:
+    needs: preflight
+    uses: ./.github/workflows/security-audit.yml
+    with:
+      revision: ${{ needs.preflight.outputs.revision }}
+
+  publish:
+    needs: [preflight, audit]
+    runs-on: ubuntu-latest
+    environment: crates-io
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.event.client_payload.tag }}
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ needs.preflight.outputs.revision }}
           persist-credentials: false
       - name: Verify the tagged package and check crates.io
         id: plan
