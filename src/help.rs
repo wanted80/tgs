@@ -23,6 +23,7 @@ pub(crate) const OVERVIEW: &str = page!(
 
 EVERYDAY USE:
     tgs --verbose "Done"         Show a delivery summary
+    tgs --attach report.pdf      Upload one document
     tgs --file notification.txt  Send a UTF-8 text file
     command | tgs               Send piped output
     tgs --no-label "Hello"       Omit the automatic source and hostname label
@@ -51,6 +52,9 @@ Put commands before options (tgs status --config PATH). Use --message or --
 to send literal command names after options.
 
 OPTIONS:
+    --attach PATH              Upload one file up to 50 MB. Explicit text is a
+                               plain caption (1024 characters including label).
+                               Without text, omit the caption and ignore stdin.
     --profile NAME              Profile [env: TGS_PROFILE; then saved default]
     --chat-id ID                Override destination [env: TGS_CHAT_ID]
     --config PATH              Configuration file [env: TGS_CONFIG]

@@ -64,23 +64,61 @@ impl Desktop {
                     .desired_width(f32::INFINITY),
             )
             .labelled_by(message_label.id);
-        if editor.changed() {
+        ui.label("Attachment (optional)");
+        let mut file_changed = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.attachment)
+                    .id_salt("draft-attachment")
+                    .hint_text("Drop one file here or enter its path")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        if ui.is_enabled() {
+            ui.input(|input| match input.raw.dropped_files.as_slice() {
+                [] => (),
+                [file] if let Some(path) = file.path().to_str() => {
+                    self.attachment = path.into();
+                    file_changed = true;
+                }
+                _ => self.notice = "Choose one local file with a Unicode path.".into(),
+            });
+        }
+        if !self.attachment.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Caption up to 1024 characters including label · 50 MB file limit");
+                if ui.button("Clear file").clicked() {
+                    self.attachment.clear();
+                    file_changed = true;
+                }
+            });
+        }
+        if editor.changed() || file_changed {
             self.draft_changed(ui.ctx());
         }
         if ui
             .add_enabled(
                 self.job.is_none()
                     && matches!(self.destination, DraftDestination::Ready(_))
-                    && !self.message.trim().is_empty(),
-                primary_button("Send message"),
+                    && (!self.message.trim().is_empty() || !self.attachment.is_empty()),
+                primary_button(if self.attachment.is_empty() {
+                    "Send message"
+                } else {
+                    "Send document"
+                }),
             )
             .clicked()
             && let DraftDestination::Ready(sender) = &self.destination
         {
             let sender = Arc::clone(sender);
             let text = self.message.clone();
+            let file = self.attachment.clone();
             self.start(ui.ctx(), Operation::Send, move |client| {
-                sender.send(&text, client).map(Event::Sent)
+                if file.is_empty() {
+                    sender.send(&text, client)
+                } else {
+                    sender.send_document(std::path::Path::new(&file), &text, client)
+                }
+                .map(Event::Sent)
             });
         }
     }

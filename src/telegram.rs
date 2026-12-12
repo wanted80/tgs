@@ -367,6 +367,37 @@ impl<S: Sleeper> TelegramClient<S> {
         })
     }
 
+    pub(crate) fn send_document(
+        &self,
+        token: &str,
+        chat_id: &str,
+        document: &crate::input::Document<'_>,
+        caption: &str,
+        options: &SendOptions,
+    ) -> Result<i64, TgsError> {
+        use ureq::unversioned::multipart::{Form, Part};
+        let topic = options.message_thread_id.map(|id| id.to_string());
+        self.send_with_retry(token, "sendDocument", |url| {
+            let mut form = Form::new().text("chat_id", chat_id);
+            if !caption.is_empty() {
+                form = form.text("caption", caption);
+            }
+            if options.disable_notification {
+                form = form.text("disable_notification", "true");
+            }
+            if options.protect_content {
+                form = form.text("protect_content", "true");
+            }
+            if let Some(id) = &topic {
+                form = form.text("message_thread_id", id);
+            }
+            self.agent.post(url).send(form.part(
+                "document",
+                Part::bytes(&document.bytes).file_name(document.name),
+            ))
+        })
+    }
+
     fn send_with_retry(
         &self,
         token: &str,

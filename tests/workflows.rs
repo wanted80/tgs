@@ -1792,3 +1792,116 @@ fn explicit_environment_credentials_bypass_keyring_lookup() {
     .expect_err("invalid");
     assert_eq!(failure.exit_code(), 2);
 }
+
+#[test]
+fn document_upload_includes_only_the_basename_and_a_bounded_caption() {
+    let dir = Directory::new();
+    let path = dir.0.join("résumé.txt");
+    fs::write(&path, "文書\0binary").expect("file");
+    let env = environment(&dir.config(), &[("TGS_TOKEN", TOKEN), ("TGS_CHAT_ID", "7")]);
+    let server = support::server(vec![("200 OK", SENT), ("200 OK", SENT)]);
+    let file = path.to_str().expect("path");
+    let caption = "🙂".repeat(1024);
+    execute(
+        &[
+            "--attach",
+            file,
+            "--silent",
+            "--protect",
+            "--topic",
+            "23",
+            "--message",
+            &caption,
+            "--no-label",
+        ],
+        &env,
+        &mut Terminal::new(&[]),
+        &server.base,
+    )
+    .expect("document");
+    execute(
+        &["--attach", file],
+        &env,
+        &mut Terminal::new(&[]),
+        &server.base,
+    )
+    .expect("no caption");
+    assert_eq!(
+        *server.methods.lock().expect("methods"),
+        ["sendDocument", "sendDocument"]
+    );
+    let bodies = server.bodies.lock().expect("bodies");
+    for body in bodies.iter() {
+        assert!(body.contains("résumé.txt") && body.contains("文書\0binary"));
+        assert!(!body.contains("tgs-workflow-"));
+        assert!(body.contains("name=\"chat_id\"\r\n\r\n7"));
+    }
+    for (field, value) in [
+        ("disable_notification", "true"),
+        ("protect_content", "true"),
+        ("message_thread_id", "23"),
+        ("caption", &caption),
+    ] {
+        assert!(
+            bodies[0].contains(&format!("name=\"{field}\"\r\n\r\n{value}")),
+            "{field}"
+        );
+    }
+    assert!(!bodies[1].contains("caption"));
+}
+
+#[test]
+fn document_validation_precedes_all_requests() {
+    let dir = Directory::new();
+    let env = environment(&dir.config(), &[("TGS_TOKEN", TOKEN), ("TGS_CHAT_ID", "7")]);
+    let server = support::server(vec![]);
+    let path = dir.0.join("private-file");
+    let file = path.to_str().expect("path");
+    let reject = |args: &[&str]| {
+        let err =
+            execute(args, &env, &mut Terminal::new(&[]), &server.base).expect_err("invalid upload");
+        assert!(!err.message().contains("private-file"));
+    };
+    reject(&["--attach", file]);
+    reject(&["--attach", dir.0.to_str().expect("path")]);
+    let f = fs::File::create(&path).expect("file");
+    reject(&["--attach", file]);
+    f.set_len(50_000_001).expect("sparse file");
+    reject(&["--attach", file]);
+    f.set_len(1).expect("shorten");
+    reject(&["--attach", file, "--attach", file]);
+    reject(&["--attach", file, "--parse-mode", "html", "caption"]);
+    reject(&["--attach", file, "--no-label", &"a".repeat(1025)]);
+    reject(&["--attach", file, "--device", "host", &"a".repeat(1024)]);
+    reject(&["--attach", "bad\nname"]);
+}
+
+#[test]
+fn document_retry_uses_the_same_snapshot_even_if_the_file_changes() {
+    let dir = Directory::new();
+    let env = environment(&dir.config(), &[("TGS_TOKEN", TOKEN), ("TGS_CHAT_ID", "7")]);
+    let path = dir.0.join("report.txt");
+    fs::write(&path, "version one").expect("file");
+    let changed = path.clone();
+    let server = support::dynamic_server(2, move |index, _| {
+        if index == 0 {
+            fs::write(&changed, "version two").expect("change");
+            (
+                "429 Too Many Requests".into(),
+                r#"{"ok":false,"error_code":429,"parameters":{"retry_after":0}}"#.into(),
+            )
+        } else {
+            ("200 OK".into(), SENT.into())
+        }
+    });
+    execute(
+        &["--attach", path.to_str().expect("path")],
+        &env,
+        &mut Terminal::new(&[]),
+        &server.base,
+    )
+    .expect("retry");
+    let bodies = server.bodies.lock().expect("bodies");
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies.iter().all(|body| body.contains("version one")));
+}

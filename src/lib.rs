@@ -137,7 +137,9 @@ pub fn send_message_with_base(
     environment: &Environment,
     api_base: &str,
 ) -> Result<SuccessReport, TgsError> {
-    split::validate_text(message)?;
+    if args.attachment.is_none() || !message.is_empty() {
+        split::validate_text(message)?;
+    }
     telegram::validate_timeout(args.timeout)?;
     if args.max_chunks == 0 {
         return Err(TgsError::usage("--max-chunks must be greater than zero"));
@@ -166,10 +168,6 @@ fn deliver_message(
     label: Option<&MessageLabel>,
     client: &TelegramClient,
 ) -> Result<SuccessReport, TgsError> {
-    let chunks = match label {
-        Some(label) => label.prepare_message(message, args.parse_mode, args.max_chunks)?,
-        None => split::prepare_message(message, args.parse_mode, args.max_chunks)?,
-    };
     let options = SendOptions {
         parse_mode: args.parse_mode,
         disable_notification: args.silent,
@@ -177,12 +175,42 @@ fn deliver_message(
         protect_content: args.protect,
         message_thread_id: args.topic,
     };
-    let message_ids = client.send_chunks(
-        &credentials.token,
-        &credentials.destination,
-        &chunks,
-        &options,
-    )?;
+    let prepare = |limit| match label {
+        Some(label) => label.prepare_message(message, args.parse_mode, limit),
+        None => split::prepare_message(message, args.parse_mode, limit),
+    };
+    let message_ids = if let Some(path) = &args.attachment {
+        if args.parse_mode != split::ParseMode::Plain {
+            return Err(TgsError::usage("attachments require plain text"));
+        }
+        let caption = if message.is_empty() {
+            String::new()
+        } else {
+            prepare(1)?
+                .pop()
+                .ok_or_else(|| TgsError::usage("missing caption"))?
+        };
+        if caption.chars().count() > 1024 {
+            return Err(TgsError::usage(
+                "caption exceeds 1024 characters including the label",
+            ));
+        }
+        let document = input::Document::read(path)?;
+        vec![client.send_document(
+            &credentials.token,
+            &credentials.destination,
+            &document,
+            &caption,
+            &options,
+        )?]
+    } else {
+        client.send_chunks(
+            &credentials.token,
+            &credentials.destination,
+            &prepare(args.max_chunks)?,
+            &options,
+        )?
+    };
 
     Ok(SuccessReport::new(
         &credentials.profile,

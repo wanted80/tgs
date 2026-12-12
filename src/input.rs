@@ -11,6 +11,44 @@ pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 /// Maximum token input size, including a trailing newline.
 pub const MAX_TOKEN_BYTES: usize = 4096;
 
+// Hold one bounded snapshot. Even if the source changes, a rate-limit retry
+// must send the same bytes and never reveal the parent directory.
+pub(crate) struct Document<'a> {
+    pub name: &'a str,
+    pub bytes: Vec<u8>,
+}
+
+impl<'a> Document<'a> {
+    pub(crate) fn read(path: &'a std::path::Path) -> Result<Self, TgsError> {
+        const LIMIT: u64 = 50_000_000;
+        let name = path.file_name().and_then(|s| s.to_str())
+            .filter(|s| !s.chars().any(|c| c.is_control() || matches!(c, '"' | '\\')))
+            .ok_or_else(|| TgsError::usage("attachment needs a valid UTF-8 filename without quotes, backslashes or control characters"))?;
+        let unreadable = |_| TgsError::config("cannot read attachment");
+        let metadata = path.metadata().map_err(unreadable)?;
+        if !metadata.is_file() {
+            return Err(TgsError::usage("attachment must be a regular file"));
+        }
+        let too_large = || TgsError::usage("attachment exceeds 50 MB");
+        if metadata.len() > LIMIT {
+            return Err(too_large());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .map_err(unreadable)?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .map_err(unreadable)?;
+        if bytes.is_empty() {
+            return Err(TgsError::usage("attachment is empty"));
+        }
+        if bytes.len() as u64 > LIMIT {
+            return Err(too_large());
+        }
+        Ok(Self { name, bytes })
+    }
+}
+
 /// Reads at most `limit + 1` bytes and rejects oversized or non-UTF-8 input.
 /// Error messages contain only the caller's static input description.
 pub fn read_text(

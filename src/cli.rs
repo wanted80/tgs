@@ -34,6 +34,8 @@ pub enum MessageSource {
 pub struct SendArgs {
     /// Explicit message source, or none for piped stdin/help behavior.
     pub source: Option<MessageSource>,
+    /// A single document with an optional plain-text caption.
+    pub attachment: Option<PathBuf>,
     /// Explicit profile override.
     pub profile: Option<String>,
     /// Explicit destination override.
@@ -68,6 +70,7 @@ impl Default for SendArgs {
     fn default() -> Self {
         Self {
             source: None,
+            attachment: None,
             profile: None,
             chat_id: None,
             config: None,
@@ -241,11 +244,12 @@ pub struct StatusArgs {
     pub output: OutputMode,
 }
 
-const OPTIONS_WITH_VALUES: [&str; 14] = [
+const OPTIONS_WITH_VALUES: [&str; 15] = [
     "-m",
     "--message",
     "-f",
     "--file",
+    "--attach",
     "--profile",
     "--chat-id",
     "--config",
@@ -574,6 +578,13 @@ fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
             "-f" | "--file" => {
                 let path = next_value(values, &mut index, value)?;
                 set_source(&mut result.source, MessageSource::File(path.into()))?;
+            }
+            "--attach" => {
+                let path = next_value(values, &mut index, value)?;
+                if path.is_empty() || result.attachment.is_some() {
+                    return Err(TgsError::usage("provide one attachment path"));
+                }
+                result.attachment = Some(path.into());
             }
             "--profile" => result.profile = Some(next_value(values, &mut index, value)?),
             "--chat-id" => result.chat_id = Some(next_value(values, &mut index, value)?),

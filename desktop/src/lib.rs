@@ -105,6 +105,7 @@ struct Desktop {
     selected: Option<String>,
     destination: DraftDestination,
     message: String,
+    attachment: String,
     form: SetupForm,
     setup: Option<Box<NewProfile>>,
     saved: Option<Arc<SetupTest>>,
@@ -122,6 +123,7 @@ impl Desktop {
             selected: None,
             destination: DraftDestination::Unavailable,
             message: String::new(),
+            attachment: String::new(),
             form: SetupForm::default(),
             setup: None,
             saved: None,
@@ -191,7 +193,7 @@ impl Desktop {
             }
             Ok(Event::Preview(Preview::NeedsSetup(reason))) => {
                 self.notice = format!("Setup needed · {reason}");
-                if self.profiles.is_empty() && self.message.is_empty() {
+                if self.profiles.is_empty() && !self.has_draft() {
                     self.page = Page::Connect;
                     self.form.name = "default".into();
                     self.notice.clear();
@@ -200,6 +202,7 @@ impl Desktop {
             Ok(Event::Sent(receipt)) => {
                 self.notice = receipt_text(&receipt);
                 self.message.clear();
+                self.attachment.clear();
                 self.destination = DraftDestination::NextDraft;
             }
             Ok(Event::Tested(receipt)) => self.notice = receipt_text(&receipt),
@@ -212,8 +215,12 @@ impl Desktop {
         }
     }
 
+    fn has_draft(&self) -> bool {
+        !self.message.is_empty() || !self.attachment.is_empty()
+    }
+
     fn draft_changed(&mut self, ctx: &egui::Context) {
-        if self.message.is_empty() {
+        if !self.has_draft() {
             self.destination = DraftDestination::NextDraft;
         } else if matches!(self.destination, DraftDestination::NextDraft) {
             self.refresh(ctx);
@@ -226,7 +233,7 @@ impl Desktop {
         self.notice.clear();
         // An existing draft keeps its original recipient.
         if let Some(saved) = self.saved.take()
-            && self.message.is_empty()
+            && !self.has_draft()
         {
             self.selected = Some(saved.profile().to_owned());
             self.refresh(ctx);

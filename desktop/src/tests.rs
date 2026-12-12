@@ -11,6 +11,7 @@ fn app_with_result(result: Result<Event, TgsError>) -> Desktop {
         selected: None,
         destination: DraftDestination::Unavailable,
         message: "通知\nsecond line".into(),
+        attachment: String::new(),
         form: SetupForm::default(),
         setup: None,
         saved: None,
@@ -192,4 +193,17 @@ fn preview_failure_does_not_take_an_in_progress_draft_to_setup() {
     assert!(app.page == Page::Send);
     assert!(!app.message.is_empty());
     assert!(matches!(app.destination, DraftDestination::Unavailable));
+}
+
+#[test]
+fn file_only_draft_survives_failure_and_clears_after_delivery() {
+    let mut app = app_with_result(Err(TgsError::telegram("upload failed")));
+    app.message.clear();
+    app.attachment = "report.txt".into();
+    app.poll();
+    assert!(app.has_draft());
+    assert_eq!(app.attachment, "report.txt");
+    app.job = app_with_result(Ok(Event::Sent(SuccessReport::new("work", "7", vec![2])))).job;
+    app.poll();
+    assert!(!app.has_draft());
 }

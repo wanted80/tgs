@@ -105,11 +105,14 @@ pub fn execute_with_base(
             }
         }
         Command::Send(args) => {
-            let Some(message) = io.read_message(
+            let message = if args.attachment.is_some() && args.source.is_none() {
+                String::new()
+            } else if let Some(text) = io.read_message(
                 args.source.as_ref(),
                 args.parse_mode.input_limit(args.max_chunks),
-            )?
-            else {
+            )? {
+                text
+            } else {
                 return write_text(io, cli::HELP);
             };
             let report = crate::send_message_with_base(&args, &message, environment, api_base)?;
