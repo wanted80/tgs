@@ -100,16 +100,13 @@ pub fn add<T: BotIdentityLookup>(
         .profiles
         .get(profile)
         .and_then(|item| item.chat_id.clone());
-    config.profiles.insert(
-        profile.to_owned(),
+    config.insert_profile(
+        profile,
         Profile {
             token: token.to_owned(),
             chat_id: chat_id.map(str::to_owned).or(preserved_chat_id),
         },
     );
-    if config.default_profile.is_none() {
-        config.default_profile = Some(profile.to_owned());
-    }
     config.save_if_unchanged(path, &initial)?;
     Ok(identity)
 }

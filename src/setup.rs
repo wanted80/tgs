@@ -107,11 +107,11 @@ pub fn execute(
     if !confirm(io, "Save this bot and destination? [y/N] ", false)? {
         return canceled();
     }
-    let select_default = initial
-        .default_profile
-        .as_deref()
-        .is_none_or(|value| value == name)
-        || confirm(io, "Use this profile by default? [Y/n] ", true)?;
+    let select_default = initial.profiles.is_empty()
+        || initial
+            .selected_name(None)
+            .is_ok_and(|current| current == Some(&name))
+        || confirm(io, "Use this profile by default? [y/N] ", false)?;
 
     save_profile(&path, &initial, &name, &token, &chat, select_default)?;
     let mut send_command = "tgs".to_owned();
@@ -212,8 +212,8 @@ fn save_profile(
     select_default: bool,
 ) -> Result<(), TgsError> {
     let mut config = initial.clone();
-    config.profiles.insert(
-        name.to_owned(),
+    config.insert_profile(
+        name,
         Profile {
             token: token.to_owned(),
             chat_id: Some(chat.id.to_string()),
@@ -540,7 +540,7 @@ impl NewProfile {
             &self.name,
             &self.token,
             chat,
-            self.initial.default_profile.is_none(),
+            self.initial.profiles.is_empty(),
         )?;
         Ok(chat)
     }

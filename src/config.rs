@@ -1,19 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod storage;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Environment, error::TgsError};
 
 const CONFIG_VERSION: u8 = 1;
-const LOCK_FILE_NAME: &str = ".tgs-config.lock";
-static NEXT_TEMPORARY_ID: AtomicU64 = AtomicU64::new(0);
-
 /// Schema-versioned local configuration.
 #[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -23,7 +18,35 @@ pub struct Config {
     /// Default profile used when no override is supplied.
     pub default_profile: Option<String>,
     /// Named token and destination profiles.
+    #[serde(deserialize_with = "unique_profiles")]
     pub profiles: BTreeMap<String, Profile>,
+}
+
+fn unique_profiles<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Profile>, D::Error> {
+    struct Profiles;
+    impl<'de> serde::de::Visitor<'de> for Profiles {
+        type Value = BTreeMap<String, Profile>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a map of unique profile names")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut profiles = BTreeMap::new();
+            while let Some((name, profile)) = map.next_entry()? {
+                if profiles.insert(name, profile).is_some() {
+                    return Err(serde::de::Error::custom("duplicate profile name"));
+                }
+            }
+            Ok(profiles)
+        }
+    }
+    deserializer.deserialize_map(Profiles)
 }
 
 impl Default for Config {
@@ -80,113 +103,17 @@ impl Config {
         }
     }
 
-    /// Loads and validates an existing configuration file.
-    pub fn load(path: &Path) -> Result<Self, TgsError> {
-        Self::read_file(&storage_target(path)?)
-    }
-
-    fn read_file(path: &Path) -> Result<Self, TgsError> {
-        let file = File::open(path).map_err(|_| {
-            TgsError::config("cannot read configuration; check its path and permissions")
-        })?;
-        let contents = crate::input::read_text(
-            file,
-            crate::input::MAX_CONFIG_BYTES,
-            crate::error::ErrorKind::Config,
-            "configuration",
-        )?;
-        let result: Self = serde_json::from_str(&contents).map_err(|error| {
-            TgsError::config(format!(
-                "invalid configuration at line {}, column {}; check the JSON schema",
-                error.line(),
-                error.column()
-            ))
-        })?;
-        result.validate_contents()?;
-        Ok(result)
-    }
-
-    /// Loads a configuration or returns an empty schema-v1 value when absent.
-    pub fn load_optional(path: &Path) -> Result<Self, TgsError> {
-        let path = storage_target(path)?;
-        match path.try_exists() {
-            Ok(true) => Self::read_file(&path),
-            Ok(false) => Ok(Self::default()),
-            Err(error) => Err(TgsError::config(format!(
-                "cannot access configuration ({}); check its path and permissions",
-                error.kind()
-            ))),
+    // Make a single implicit selection explicit before inserting a second profile.
+    // Preserve intentionally ambiguous configurations until the user chooses.
+    pub(crate) fn insert_profile(&mut self, name: &str, profile: Profile) {
+        if self.default_profile.is_none() {
+            self.default_profile = match self.profiles.len() {
+                0 => Some(name.to_owned()),
+                1 => self.profiles.keys().next().cloned(),
+                _ => None,
+            };
         }
-    }
-
-    /// Atomically replaces the configuration with restrictive permissions where supported.
-    /// This is an unconditional replacement. CLI updates use a checked snapshot.
-    pub fn save(&self, path: &Path) -> Result<(), TgsError> {
-        self.save_checked(path, None)
-    }
-
-    // Compare and replace under the same OS lock so two tgs writers cannot both
-    // accept a stale snapshot. No lock is held during prompts or network calls.
-    pub(crate) fn save_if_unchanged(&self, path: &Path, initial: &Self) -> Result<(), TgsError> {
-        self.save_checked(path, Some(initial))
-    }
-
-    fn save_checked(&self, path: &Path, initial: Option<&Self>) -> Result<(), TgsError> {
-        self.validate_contents()?;
-        let target = storage_target(path)?;
-        let path = target.as_path();
-        let serialized = serde_json::to_vec_pretty(self)
-            .map_err(|_| TgsError::config("cannot encode configuration"))?;
-        if serialized.len() >= crate::input::MAX_CONFIG_BYTES {
-            return Err(TgsError::config(
-                "configuration exceeds the 1 MiB size limit",
-            ));
-        }
-        let parent = path
-            .parent()
-            .filter(|value| !value.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut directory = fs::DirBuilder::new();
-        directory.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            directory.mode(0o700);
-        }
-        directory.create(parent).map_err(|_| {
-            TgsError::config(
-                "cannot create configuration directory; check its path and permissions",
-            )
-        })?;
-        let _lock = lock_directory(parent)?;
-        if let Some(initial) = initial
-            && Self::load_optional(path)? != *initial
-        {
-            return Err(TgsError::config(
-                "configuration changed during this command; nothing saved, please retry",
-            ));
-        }
-        let (temporary, mut file) = create_temporary_file(parent)?;
-        let write_result = (|| -> std::io::Result<()> {
-            file.write_all(&serialized)?;
-            file.write_all(b"\n")?;
-            file.sync_all()
-        })();
-        drop(file);
-        if let Err(error) = write_result {
-            let _ignored = fs::remove_file(&temporary);
-            return Err(TgsError::config(format!(
-                "cannot write configuration ({}); check free space and directory permissions",
-                error.kind()
-            )));
-        }
-        fs::rename(&temporary, path).map_err(|error| {
-            let _ignored = fs::remove_file(&temporary);
-            TgsError::config(format!(
-                "cannot replace configuration ({}); check the file and directory permissions",
-                error.kind()
-            ))
-        })
+        self.profiles.insert(name.to_owned(), profile);
     }
 
     fn validate_contents(&self) -> Result<(), TgsError> {
@@ -226,80 +153,6 @@ impl Config {
     }
 }
 
-// A rename must replace the same file the reader opened. Resolve a leaf
-// symlink before choosing the lock and temporary-file directory. A dangling
-// link has no existing target to replace safely.
-fn storage_target(path: &Path) -> Result<PathBuf, TgsError> {
-    validate_storage_path(path)?;
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_symlink() => {
-            let target = fs::canonicalize(path).map_err(|_| {
-                TgsError::config(
-                    "cannot resolve configuration symlink; check its target and permissions",
-                )
-            })?;
-            validate_storage_path(&target)?;
-            Ok(target)
-        }
-        Ok(_) => Ok(path.to_owned()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path.to_owned()),
-        Err(error) => Err(TgsError::config(format!(
-            "cannot access configuration ({}); check its path and permissions",
-            error.kind()
-        ))),
-    }
-}
-
-fn validate_storage_path(path: &Path) -> Result<(), TgsError> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| TgsError::config("configuration path must name a file"))?;
-    if name.to_str().is_some_and(|name| {
-        name.trim_end_matches(['.', ' '])
-            .eq_ignore_ascii_case(LOCK_FILE_NAME)
-    }) {
-        return Err(TgsError::config(
-            "configuration path uses the reserved lock filename",
-        ));
-    }
-    Ok(())
-}
-
-struct ConfigurationLock(File);
-
-impl Drop for ConfigurationLock {
-    fn drop(&mut self) {
-        // Close alone can leave a Unix lock held by a duplicated/inherited
-        // handle (including a concurrent fork before exec closes CLOEXEC fds).
-        // Explicitly unlock the shared open-file description first.
-        let _release = self.0.unlock();
-    }
-}
-
-fn lock_directory(parent: &Path) -> Result<ConfigurationLock, TgsError> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(parent.join(LOCK_FILE_NAME)).map_err(|_| {
-        TgsError::config("cannot open configuration lock; check directory permissions")
-    })?;
-    match file.try_lock() {
-        Ok(()) => Ok(ConfigurationLock(file)),
-        Err(std::fs::TryLockError::WouldBlock) => Err(TgsError::config(
-            "configuration is busy; another tgs command is saving it, please retry",
-        )),
-        Err(_) => Err(TgsError::config(
-            "cannot lock configuration; check filesystem locking support",
-        )),
-    }
-    // The handle closes on return from the save, releasing the OS lock even if
-    // the process exits abnormally. The empty lock file must never be unlinked.
-}
-
 impl fmt::Debug for Config {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -324,41 +177,6 @@ impl fmt::Debug for Profile {
             .field("chat_id_is_set", &self.chat_id.is_some())
             .finish()
     }
-}
-
-fn create_temporary_file(parent: &Path) -> Result<(PathBuf, File), TgsError> {
-    const MAX_ATTEMPTS: usize = 100;
-    for _ in 0..MAX_ATTEMPTS {
-        let id = NEXT_TEMPORARY_ID.fetch_add(1, Ordering::Relaxed);
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path = parent.join(format!(
-            ".tgs-config-{}-{timestamp}-{id}.tmp",
-            std::process::id()
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => {
-                return Err(TgsError::config(format!(
-                    "cannot create temporary configuration ({}); check directory permissions and free space",
-                    error.kind()
-                )));
-            }
-        }
-    }
-    Err(TgsError::config(
-        "cannot allocate a temporary configuration file; retry the command",
-    ))
 }
 
 /// Validates a local profile name without filesystem side effects.
@@ -414,7 +232,7 @@ pub fn validate_chat_id(chat_id: &str) -> Result<(), TgsError> {
     Ok(())
 }
 
-/// Creates an empty named profile and selects it when no default exists.
+/// Creates an empty named profile, preserving the existing default.
 pub fn init_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
     validate_profile_name(profile)?;
     let mut config = Config::load_optional(path)?;
@@ -424,12 +242,7 @@ pub fn init_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
             "profile `{profile}` already exists"
         )));
     }
-    config
-        .profiles
-        .insert(profile.to_owned(), Profile::default());
-    if config.default_profile.is_none() {
-        config.default_profile = Some(profile.to_owned());
-    }
+    config.insert_profile(profile, Profile::default());
     config.save_if_unchanged(path, &initial)
 }
 
@@ -455,16 +268,14 @@ pub fn set_profile(
 
     let mut config = Config::load_optional(path)?;
     let initial = config.clone();
-    let entry = config.profiles.entry(profile.to_owned()).or_default();
+    let mut entry = config.profiles.get(profile).cloned().unwrap_or_default();
     if let Some(value) = token {
         entry.token = value.to_owned();
     }
     if let Some(value) = chat_id {
         entry.chat_id = Some(value.to_owned());
     }
-    if config.default_profile.is_none() {
-        config.default_profile = Some(profile.to_owned());
-    }
+    config.insert_profile(profile, entry);
     config.save_if_unchanged(path, &initial)
 }
 
@@ -611,16 +422,31 @@ fn platform_config_directory(environment: &Environment) -> Result<Option<PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    const TOKEN: &str = "000000:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    pub(super) const TOKEN: &str = "000000:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-    fn test_path(name: &str) -> PathBuf {
+    pub(super) fn test_path(name: &str) -> PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
         std::env::temp_dir().join(format!("tgs-{name}-{}-{nonce}", std::process::id()))
+    }
+
+    #[test]
+    fn duplicate_names_are_rejected_without_overwriting_the_file() {
+        let directory = test_path("duplicates");
+        fs::create_dir(&directory).expect("directory");
+        let path = directory.join("config.json");
+        let raw = r#"{"version":1,"profiles":{"ops":{"token":"","chat_id":"1"},"op\u0073":{"token":"","chat_id":"2"}}}"#;
+        fs::write(&path, raw).expect("fixture");
+        let error = init_profile(&path, "other").expect_err("duplicate key");
+        assert_eq!(error.exit_code(), 3);
+        assert!(!error.message().contains("ops"));
+        assert_eq!(fs::read_to_string(path).expect("read"), raw);
+        fs::remove_dir_all(directory).expect("cleanup");
     }
 
     #[test]
@@ -642,151 +468,6 @@ mod tests {
         let loaded = Config::load(&path).expect("load");
         assert_eq!(loaded.default_profile.as_deref(), Some("ops"));
         assert_eq!(loaded.profiles["ops"].token, TOKEN);
-        fs::remove_dir_all(directory).expect("cleanup");
-    }
-
-    #[test]
-    fn failed_replacement_hides_the_path_and_cleans_up_the_temporary_file() {
-        let directory = test_path("replace-error");
-        let destination = directory.join("private-path-marker");
-        fs::create_dir_all(&destination).expect("existing directory at destination");
-        let error = Config::default()
-            .save(&destination)
-            .expect_err("cannot replace directory");
-        assert_eq!(error.exit_code(), 3);
-        assert!(error.message().contains("cannot replace configuration"));
-        for json in [false, true] {
-            let mut output = Vec::new();
-            error.write_to(&mut output, json).expect("render error");
-            assert!(!String::from_utf8_lossy(&output).contains("private-path-marker"));
-        }
-        assert!(destination.is_dir());
-        assert_eq!(fs::read_dir(&directory).expect("entries").count(), 2);
-        fs::remove_dir_all(directory).expect("cleanup");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn symlinked_configuration_is_updated_under_the_target_lock() {
-        use std::os::unix::fs::symlink;
-        let dir = test_path("linked");
-        let target = dir.join("shared").join("profiles.json");
-        init_profile(&target, "first").expect("first profile");
-        let alias = dir.join("alias.json");
-        symlink("shared/profiles.json", &alias).expect("relative link");
-        let lock = lock_directory(target.parent().expect("directory")).expect("target lock");
-        assert!(
-            init_profile(&alias, "second")
-                .expect_err("same lock")
-                .message()
-                .contains("busy")
-        );
-        drop(lock);
-        init_profile(&alias, "second").expect("save via link");
-        assert!(alias.is_symlink());
-        assert_eq!(
-            Config::load(&alias).expect("alias"),
-            Config::load(&target).expect("target")
-        );
-        assert!(
-            Config::load(&target)
-                .expect("target")
-                .profiles
-                .contains_key("second")
-        );
-        assert!(!dir.join(LOCK_FILE_NAME).exists());
-        let dangling = dir.join("dangling");
-        symlink("missing.json", &dangling).expect("link");
-        assert!(Config::load_optional(&dangling).is_err());
-        assert!(Config::default().save(&dangling).is_err());
-        assert!(dangling.is_symlink());
-        fs::remove_dir_all(dir).expect("cleanup");
-    }
-
-    #[test]
-    fn save_atomically_replaces_an_existing_configuration() {
-        let directory = test_path("replace");
-        let path = directory.join("config.json");
-        Config::default().save(&path).expect("first save");
-
-        let mut replacement = Config {
-            default_profile: Some("ops".to_owned()),
-            ..Config::default()
-        };
-        replacement.profiles.insert(
-            "ops".to_owned(),
-            Profile {
-                token: TOKEN.to_owned(),
-                chat_id: Some("-100123".to_owned()),
-            },
-        );
-        replacement.save(&path).expect("replacement save");
-
-        let loaded = Config::load(&path).expect("load replacement");
-        assert_eq!(loaded.default_profile.as_deref(), Some("ops"));
-        assert_eq!(loaded.profiles["ops"].chat_id.as_deref(), Some("-100123"));
-        assert_eq!(
-            fs::read_dir(&directory).expect("directory entries").count(),
-            2,
-            "only the configuration and persistent empty lock file should remain"
-        );
-        assert_eq!(
-            fs::metadata(directory.join(LOCK_FILE_NAME))
-                .expect("lock")
-                .len(),
-            0
-        );
-        fs::remove_dir_all(directory).expect("cleanup");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn save_uses_restrictive_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = test_path("permissions");
-        let path = directory.join("config.json");
-        Config::default().save(&path).expect("save");
-        assert_eq!(
-            fs::metadata(&directory)
-                .expect("directory")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        assert_eq!(
-            fs::metadata(&path).expect("file").permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(directory.join(LOCK_FILE_NAME))
-                .expect("lock")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        fs::remove_dir_all(directory).expect("cleanup");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn save_creates_private_ancestors_and_preserves_existing_directory_modes() {
-        use std::os::unix::fs::PermissionsExt;
-        let directory = test_path("nested-permissions");
-        fs::create_dir(&directory).expect("existing directory");
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o750)).expect("fixture mode");
-        let parent = directory.join("new");
-        let leaf = parent.join("tgs");
-        Config::default()
-            .save(&leaf.join("config.json"))
-            .expect("nested save");
-        for (path, mode) in [(&directory, 0o750), (&parent, 0o700), (&leaf, 0o700)] {
-            assert_eq!(
-                fs::metadata(path).expect("mode").permissions().mode() & 0o777,
-                mode
-            );
-        }
         fs::remove_dir_all(directory).expect("cleanup");
     }
 
@@ -953,80 +634,6 @@ mod tests {
         ] {
             assert!(validate_chat_id(invalid).is_err(), "{invalid}");
         }
-    }
-
-    #[test]
-    fn checked_saves_reject_stale_snapshots_without_losing_updates() {
-        let directory = test_path("snapshot-conflict");
-        let path = directory.join("config.json");
-        let initial = Config::default();
-        initial.save(&path).expect("initial");
-        let mut pending = initial.clone();
-        pending
-            .profiles
-            .insert("pending".to_owned(), Profile::default());
-        init_profile(&path, "concurrent").expect("other writer");
-        let before = fs::read(&path).expect("before");
-        let error = pending
-            .save_if_unchanged(&path, &initial)
-            .expect_err("conflict");
-        assert_eq!(error.exit_code(), 3);
-        assert!(error.message().contains("changed during this command"));
-        assert_eq!(fs::read(&path).expect("after"), before);
-        assert!(
-            Config::load(&path)
-                .expect("load")
-                .profiles
-                .contains_key("concurrent")
-        );
-        fs::remove_dir_all(directory).expect("cleanup");
-    }
-
-    #[test]
-    fn busy_configuration_fails_without_writing_and_unlocks_on_close() {
-        let directory = test_path("busy-lock");
-        let path = directory.join("config.json");
-        Config::default().save(&path).expect("initial");
-        let before = fs::read(&path).expect("before");
-        let lock = lock_directory(&directory).expect("hold lock");
-        let error = init_profile(&path, "pending").expect_err("busy");
-        assert_eq!(error.exit_code(), 3);
-        assert!(error.message().contains("configuration is busy"));
-        assert_eq!(fs::read(&path).expect("after"), before);
-        drop(lock);
-        init_profile(&path, "pending").expect("lock released");
-        assert_eq!(
-            fs::metadata(directory.join(LOCK_FILE_NAME))
-                .expect("lock")
-                .len(),
-            0
-        );
-        fs::remove_dir_all(directory).expect("cleanup");
-    }
-
-    #[test]
-    fn releasing_a_configuration_lock_does_not_wait_for_duplicated_handles() {
-        let directory = test_path("duplicated-lock");
-        fs::create_dir(&directory).expect("directory");
-        let lock = lock_directory(&directory).expect("first lock");
-        let duplicate = lock.0.try_clone().expect("duplicate handle");
-        drop(lock);
-        let next = lock_directory(&directory).expect("released despite live duplicate");
-        drop(next);
-        drop(duplicate);
-        fs::remove_dir_all(directory).expect("cleanup");
-    }
-
-    #[test]
-    fn reserved_lock_filename_is_rejected_before_creating_state() {
-        let directory = test_path("reserved-lock");
-        for name in [LOCK_FILE_NAME, ".TGS-CONFIG.LOCK", ".tgs-config.lock. "] {
-            let error = Config::default()
-                .save(&directory.join(name))
-                .expect_err("reserved");
-            assert_eq!(error.exit_code(), 3);
-        }
-        assert!(!directory.exists());
     }
 
     #[test]

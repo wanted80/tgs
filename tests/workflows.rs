@@ -1696,3 +1696,61 @@ fn desktop_connect_rejects_bad_input_and_existing_names_before_contacting_telegr
     assert_eq!(fs::read(&path).expect("unchanged"), before);
     assert!(server.methods.lock().expect("requests").is_empty());
 }
+
+#[test]
+fn adding_a_second_profile_keeps_unattended_delivery_on_the_original_chat() {
+    use tgs_cli::{
+        setup::{DestinationChoice, NewProfile},
+        telegram::TelegramClient,
+    };
+    for command in ["init", "set", "bot", "setup", "desktop"] {
+        let directory = Directory::new();
+        let path = directory.config();
+        save_profile(&path, "original", TOKEN, "8");
+        let env = environment(&path, &[]);
+        let mut responses = match command {
+            "bot" => vec![("200 OK", IDENTITY)],
+            "setup" | "desktop" => vec![("200 OK", IDENTITY), ("200 OK", CHAT)],
+            _ => vec![],
+        };
+        responses.push(("200 OK", SENT));
+        let server = support::server(responses);
+        let mut term = Terminal::new(&["yes", "", "no"]);
+        match command {
+            "init" => tgs_cli::config::init_profile(&path, "new").expect("init"),
+            "set" => tgs_cli::config::set_profile(&path, "new", Some("7"), None).expect("set"),
+            "bot" => execute(
+                &["bot", "add", "new", "--chat-id", "7"],
+                &env,
+                &mut term,
+                &server.base,
+            )
+            .expect("add"),
+            "setup" => execute(
+                &["setup", "new", "--chat-id", "7"],
+                &env,
+                &mut term,
+                &server.base,
+            )
+            .expect("setup"),
+            _ => {
+                let client = TelegramClient::new(&server.base, 2).expect("client");
+                NewProfile::begin(
+                    &env,
+                    "new".into(),
+                    TOKEN.into(),
+                    DestinationChoice::Chat("7"),
+                    &client,
+                )
+                .expect("verify")
+                .save()
+                .expect("save");
+            }
+        }
+        execute(&["hello"], &env, &mut term, &server.base).expect("unattended send");
+        let bodies = server.bodies.lock().expect("requests");
+        let sent: serde_json::Value =
+            serde_json::from_str(bodies.last().expect("send")).expect("json");
+        assert_eq!(sent["chat_id"], "8", "{command}");
+    }
+}
