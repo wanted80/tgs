@@ -47,6 +47,8 @@ const SEND: &str = page!(
 
 Choose one source: positional words, -m/--message TEXT, -f/--file PATH,
 or piped stdin when no source is specified. Use -- before option-like text.
+Put commands before options (tgs status --config PATH). Use --message or --
+to send literal command names after options.
 
 OPTIONS:
     --profile NAME              Profile [env: TGS_PROFILE; then saved default]

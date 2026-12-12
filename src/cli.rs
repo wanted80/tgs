@@ -305,10 +305,8 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Tgs
         values.remove(0);
         return parse_bot(&values).map(Command::Bot);
     }
-    if values.first().map(String::as_str) == Some("send") {
-        values.remove(0);
-    }
-    parse_send(&values).map(Command::Send)
+    let explicit = values.first().is_some_and(|v| v == "send");
+    parse_send(&values[usize::from(explicit)..], explicit).map(Command::Send)
 }
 
 fn contains_standalone_flag(values: &[String], flags: &[&str]) -> bool {
@@ -399,15 +397,20 @@ fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
     }
 }
 
-fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
-    let action_name = values
-        .first()
-        .ok_or_else(|| TgsError::usage("missing bot command; use `tgs --help`"))?;
+// Both profile command families use the same flags and positional grammar.
+struct ProfileOptions {
+    config: Option<PathBuf>,
+    positional: Vec<String>,
+    chat_id: Option<String>,
+    token_stdin: bool,
+}
+
+fn profile_options(values: &[String]) -> Result<ProfileOptions, TgsError> {
     let mut config = None;
     let mut positional = Vec::new();
     let mut chat_id = None;
     let mut token_stdin = false;
-    let mut index = 1;
+    let mut index = 0;
     while index < values.len() {
         match values[index].as_str() {
             "--" => {
@@ -425,15 +428,28 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
         index += 1;
     }
 
-    let one_profile = |command: &str| -> Result<String, TgsError> {
-        if positional.len() != 1 {
-            return Err(TgsError::usage(format!(
-                "bot {command} requires exactly one profile name"
-            )));
-        }
-        crate::config::validate_profile_name(&positional[0])?;
-        Ok(positional[0].clone())
-    };
+    validate_config_path(config.as_deref())?;
+    if let Some(value) = chat_id.as_deref() {
+        crate::config::validate_chat_id(value)?;
+    }
+    for profile in &positional {
+        crate::config::validate_profile_name(profile)?;
+    }
+    Ok(ProfileOptions { config, positional, chat_id, token_stdin })
+}
+
+fn one_profile(positional: &[String], command: &str) -> Result<String, TgsError> {
+    match positional {
+        [name] => Ok(name.clone()),
+        _ => Err(TgsError::usage(format!("{command} requires exactly one profile name"))),
+    }
+}
+
+fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
+    let action_name = values
+        .first()
+        .ok_or_else(|| TgsError::usage("missing bot command; use `tgs --help`"))?;
+    let ProfileOptions { config, positional, chat_id, token_stdin } = profile_options(&values[1..])?;
     let no_input_flags = |command: &str| -> Result<(), TgsError> {
         if chat_id.is_some() || token_stdin {
             Err(TgsError::usage(format!(
@@ -444,10 +460,6 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
         }
     };
 
-    if let Some(value) = chat_id.as_deref() {
-        crate::config::validate_chat_id(value)?;
-    }
-
     let action = match action_name.as_str() {
         "create" => {
             if token_stdin {
@@ -456,18 +468,18 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
                 ));
             }
             BotAction::Create {
-                profile: one_profile("create")?,
+                profile: one_profile(&positional, "bot create")?,
                 chat_id,
             }
         }
         "add" => BotAction::Add {
-            profile: one_profile("add")?,
+            profile: one_profile(&positional, "bot add")?,
             chat_id,
             token_stdin,
         },
         "list" => {
             no_input_flags("list")?;
-            ensure_no_bot_positionals(&positional, "list")?;
+            ensure_no_positionals(&positional, "bot list")?;
             BotAction::List
         }
         "info" | "chats" => {
@@ -476,9 +488,6 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
                 return Err(TgsError::usage(format!(
                     "bot {action_name} accepts at most one profile"
                 )));
-            }
-            if let Some(profile) = positional.first() {
-                crate::config::validate_profile_name(profile)?;
             }
             if action_name == "info" {
                 BotAction::Info {
@@ -493,22 +502,21 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
         "use" => {
             no_input_flags("use")?;
             BotAction::Use {
-                profile: one_profile("use")?,
+                profile: one_profile(&positional, "bot use")?,
             }
         }
         "remove" => {
             no_input_flags("remove")?;
             BotAction::Remove {
-                profile: one_profile("remove")?,
+                profile: one_profile(&positional, "bot remove")?,
             }
         }
         _ => return Err(TgsError::usage("unknown bot command; use --help")),
     };
-    validate_config_path(config.as_deref())?;
     Ok(BotArgs { config, action })
 }
 
-fn parse_send(values: &[String]) -> Result<SendArgs, TgsError> {
+fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
     let mut result = SendArgs::default();
     let mut positional = Vec::new();
     let mut index = 0;
@@ -521,6 +529,11 @@ fn parse_send(values: &[String]) -> Result<SendArgs, TgsError> {
             continue;
         }
         if !options || !value.starts_with('-') || value == "-" {
+            if !explicit && options && positional.is_empty()
+                && matches!(value.as_str(), "bot" | "config" | "setup" | "send" | "status")
+            {
+                return Err(TgsError::usage("put the command before its options, or use --message or -- for literal text"));
+            }
             positional.push(value.clone());
             index += 1;
             continue;
@@ -614,37 +627,7 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
     let action_name = values
         .first()
         .ok_or_else(|| TgsError::usage("missing config command; use `tgs --help`"))?;
-    let mut config = None;
-    let mut positional = Vec::new();
-    let mut chat_id = None;
-    let mut token_stdin = false;
-    let mut index = 1;
-    while index < values.len() {
-        match values[index].as_str() {
-            "--" => {
-                positional.extend(values[index + 1..].iter().cloned());
-                break;
-            }
-            "--config" => config = Some(next_value(values, &mut index, "--config")?.into()),
-            "--chat-id" => chat_id = Some(next_value(values, &mut index, "--chat-id")?),
-            "--token-stdin" => token_stdin = true,
-            value if value.starts_with('-') => {
-                return Err(TgsError::usage("unknown option; use --help"));
-            }
-            value => positional.push(value.to_owned()),
-        }
-        index += 1;
-    }
-
-    let one_profile = |command: &str| -> Result<String, TgsError> {
-        if positional.len() != 1 {
-            return Err(TgsError::usage(format!(
-                "config {command} requires exactly one profile name"
-            )));
-        }
-        crate::config::validate_profile_name(&positional[0])?;
-        Ok(positional[0].clone())
-    };
+    let ProfileOptions { config, positional, chat_id, token_stdin } = profile_options(&values[1..])?;
     let no_set_flags = || -> Result<(), TgsError> {
         if chat_id.is_some() || token_stdin {
             Err(TgsError::usage(
@@ -654,10 +637,6 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
             Ok(())
         }
     };
-
-    if let Some(value) = chat_id.as_deref() {
-        crate::config::validate_chat_id(value)?;
-    }
 
     let action = match action_name.as_str() {
         "init" => {
@@ -673,22 +652,19 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
             ConfigAction::Init { profile }
         }
         "set" => ConfigAction::Set {
-            profile: one_profile("set")?,
+            profile: one_profile(&positional, "config set")?,
             chat_id,
             token_stdin,
         },
         "list" => {
             no_set_flags()?;
-            ensure_no_positionals(&positional, "list")?;
+            ensure_no_positionals(&positional, "config list")?;
             ConfigAction::List
         }
         "show" => {
             no_set_flags()?;
             if positional.len() > 1 {
                 return Err(TgsError::usage("config show accepts at most one profile"));
-            }
-            if let Some(profile) = positional.first() {
-                crate::config::validate_profile_name(profile)?;
             }
             ConfigAction::Show {
                 profile: positional.first().cloned(),
@@ -697,25 +673,24 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
         "use" => {
             no_set_flags()?;
             ConfigAction::Use {
-                profile: one_profile("use")?,
+                profile: one_profile(&positional, "config use")?,
             }
         }
         "remove" => {
             no_set_flags()?;
             ConfigAction::Remove {
-                profile: one_profile("remove")?,
+                profile: one_profile(&positional, "config remove")?,
             }
         }
         "path" => {
             no_set_flags()?;
-            ensure_no_positionals(&positional, "path")?;
+            ensure_no_positionals(&positional, "config path")?;
             ConfigAction::Path
         }
         _ => {
             return Err(TgsError::usage("unknown config command; use --help"));
         }
     };
-    validate_config_path(config.as_deref())?;
     Ok(ConfigArgs { config, action })
 }
 
@@ -754,17 +729,7 @@ fn ensure_no_positionals(values: &[String], command: &str) -> Result<(), TgsErro
         Ok(())
     } else {
         Err(TgsError::usage(format!(
-            "config {command} does not accept arguments"
-        )))
-    }
-}
-
-fn ensure_no_bot_positionals(values: &[String], command: &str) -> Result<(), TgsError> {
-    if values.is_empty() {
-        Ok(())
-    } else {
-        Err(TgsError::usage(format!(
-            "bot {command} does not accept arguments"
+            "{command} does not accept arguments"
         )))
     }
 }
@@ -938,6 +903,22 @@ mod tests {
             assert_eq!(error.exit_code(), 2);
             assert!(!error.message().contains("PRIVATE_VALUE"));
         }
+    }
+
+    #[test]
+    fn commands_after_options_never_turn_into_accidental_messages() {
+        for command in ["config", "setup", "status", "send", "bot"] {
+            let error = parse(args(&["--config", "local", command])).expect_err("ambiguous");
+            assert_eq!(error.exit_code(), 2);
+            for input in [
+                vec!["send", "--config", "local", command],
+                vec!["--config", "local", "--", command],
+                vec!["--config", "local", "--message", command],
+            ] {
+                assert!(matches!(parse(args(&input)), Ok(Command::Send(_))));
+            }
+        }
+        assert!(parse(args(&["--config", "local", "config", "set", "ops", "--chat-id", "9"])).is_err());
     }
 
     #[test]
