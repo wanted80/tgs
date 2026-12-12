@@ -38,24 +38,27 @@ fn binary_entrypoint_contains_io_but_no_storage_or_transport_implementation() {
 
 #[test]
 fn production_sources_contain_no_runtime_test_endpoint_override() {
-    for module in [
-        "src/app.rs",
-        "src/input.rs",
-        "src/setup.rs",
-        "src/bot.rs",
-        "src/cli.rs",
-        "src/config.rs",
-        "src/error.rs",
-        "src/help.rs",
-        "src/lib.rs",
-        "src/main.rs",
-        "src/output.rs",
-        "src/split.rs",
-        "src/telegram.rs",
-    ] {
-        assert!(
-            !source(module).contains("TGS_TEST_"),
-            "{module} contains a runtime test hook"
-        );
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let mut directories = vec![root.join("src")];
+    // The published CLI package doesn't contain the desktop workspace member.
+    if root.join("desktop/Cargo.toml").exists() {
+        directories.push(root.join("desktop/src"));
+    }
+    while let Some(dir) = directories.pop() {
+        for entry in fs::read_dir(dir).expect("source tree") {
+            let entry = entry.expect("directory entry");
+            let path = entry.path();
+            if entry.file_type().expect("file type").is_dir() {
+                directories.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                assert!(
+                    !fs::read_to_string(&path)
+                        .expect("source")
+                        .contains("TGS_TEST_"),
+                    "{} contains a runtime test hook",
+                    path.display()
+                );
+            }
+        }
     }
 }
