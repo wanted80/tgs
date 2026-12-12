@@ -54,10 +54,7 @@ fn account(path: &Path, handle: &str) -> Result<String, TgsError> {
     let target = match fs::canonicalize(path) {
         Ok(path) => path,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
+            let parent = super::storage::parent_directory(path);
             fs::canonicalize(parent)
                 .map_err(|_| TgsError::config("cannot resolve keyring location"))?
                 .join(
@@ -145,7 +142,38 @@ fn secure_with_vault(path: &Path, name: &str, vault: &impl Vault) -> Result<(), 
     updated.save_with_vault(path, &initial, name, true, vault)
 }
 
+pub(crate) fn validate_handle(handle: &str) -> Result<(), TgsError> {
+    if !valid_hex(handle, 64) {
+        return Err(TgsError::usage(
+            "use the cleanup code from the keyring warning",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn cleanup(path: &Path, handle: &str) -> Result<(), TgsError> {
+    cleanup_with_vault(path, handle, &SystemVault)
+}
+
+fn cleanup_with_vault(path: &Path, handle: &str, vault: &impl Vault) -> Result<(), TgsError> {
+    validate_handle(handle)?;
+    Config::with_locked_snapshot(path, |target, current| {
+        if current.uses_handle(handle) {
+            return Err(TgsError::config(
+                "cannot remove an active keyring credential",
+            ));
+        }
+        vault.remove(&account(target, handle)?)
+    })
+}
+
 impl Config {
+    fn uses_handle(&self, handle: &str) -> bool {
+        self.profiles
+            .values()
+            .any(|profile| profile.owned_handle().as_deref() == Some(handle))
+    }
+
     pub(crate) fn save_change(
         self,
         path: &Path,
@@ -178,12 +206,9 @@ impl Config {
             let value = std::mem::replace(&mut profile.token, format!("keyring:v2:{id}"));
             pending = Some((hex::encode(Sha256::digest(id)), value));
         }
-        let retired = old.and_then(Profile::owned_handle).filter(|id| {
-            !self
-                .profiles
-                .values()
-                .any(|profile| profile.owned_handle().as_ref() == Some(id))
-        });
+        let retired = old
+            .and_then(Profile::owned_handle)
+            .filter(|handle| !self.uses_handle(handle));
         let mut staged = None;
         let mut retire_account = None;
         let result = self.save_checked(path, Some(initial), |target| {
@@ -205,12 +230,10 @@ impl Config {
             }
             return Err(error);
         }
-        if let Some(key) = retire_account
+        if let (Some(key), Some(handle)) = (retire_account, retired)
             && vault.remove(&key).is_err()
         {
-            return Err(TgsError::config(
-                "configuration saved, but the retired tgs-cli credential could not be removed from the OS keyring",
-            ));
+            return Err(TgsError::cleanup_pending(&handle));
         }
         Ok(())
     }
@@ -223,20 +246,31 @@ mod tests {
     use std::{cell::RefCell, collections::BTreeMap, fs};
 
     #[derive(Default)]
-    struct Memory(RefCell<BTreeMap<String, String>>, bool);
+    struct Memory {
+        entries: RefCell<BTreeMap<String, String>>,
+        fail_put: bool,
+        fail_remove: bool,
+    }
     impl Vault for Memory {
         fn get(&self, id: &str) -> Result<String, TgsError> {
-            self.0.borrow().get(id).cloned().ok_or_else(unavailable)
+            self.entries
+                .borrow()
+                .get(id)
+                .cloned()
+                .ok_or_else(unavailable)
         }
         fn put(&self, id: &str, value: &str) -> Result<(), TgsError> {
-            if self.1 {
+            if self.fail_put {
                 return Err(unavailable());
             }
-            self.0.borrow_mut().insert(id.into(), value.into());
+            self.entries.borrow_mut().insert(id.into(), value.into());
             Ok(())
         }
         fn remove(&self, id: &str) -> Result<(), TgsError> {
-            self.0.borrow_mut().remove(id);
+            if self.fail_remove {
+                return Err(unavailable());
+            }
+            self.entries.borrow_mut().remove(id);
             Ok(())
         }
     }
@@ -247,12 +281,16 @@ mod tests {
         let path = dir.join("file");
         super::super::set_profile(&path, "ops", Some("7"), Some(TOKEN)).expect("fixture");
         let original = Config::load(&path).expect("fixture");
-        let locked = Memory(RefCell::default(), true);
+        let locked = Memory {
+            fail_put: true,
+            ..Memory::default()
+        };
         let failure = original
             .clone()
             .save_with_vault(&path, &original, "ops", true, &locked)
             .expect_err("locked");
         assert_eq!(failure.exit_code(), 3);
+        assert!(!failure.configuration_committed());
         assert!(!failure.message().contains(TOKEN));
         assert_eq!(Config::load(&path).expect("unchanged"), original);
         let vault = Memory::default();
@@ -287,18 +325,18 @@ mod tests {
                 == other
         );
         assert!(!fs::read_to_string(&path).expect("read").contains(&other));
-        assert_eq!(vault.0.borrow().len(), 1);
+        assert_eq!(vault.entries.borrow().len(), 1);
         assert!(
             original
                 .clone()
                 .save_with_vault(&path, &original, "ops", true, &vault)
                 .is_err()
         );
-        assert_eq!(vault.0.borrow().len(), 1);
+        assert_eq!(vault.entries.borrow().len(), 1);
         Config::default()
             .save_with_vault(&path, &rotated, "ops", false, &vault)
             .expect("delete");
-        assert!(vault.0.borrow().is_empty());
+        assert!(vault.entries.borrow().is_empty());
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
@@ -354,7 +392,7 @@ mod tests {
                 .expect("original credential")
                 == TOKEN
         );
-        assert_eq!(vault.0.borrow().len(), 2);
+        assert_eq!(vault.entries.borrow().len(), 2);
         fs::remove_dir_all(dir).expect("cleanup");
     }
 
@@ -386,6 +424,62 @@ mod tests {
             .save_with_vault(&path, &shared, "other", false, &vault)
             .expect("remove duplicate");
         secure_with_vault(&path, "ops", &vault).expect("preserve live reference");
+        fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_retirement_commits_once_and_retry_protects_active_credentials() {
+        let dir = test_path("retire");
+        let path = dir.join("config.json");
+        let other_path = dir.join("other.json");
+        let mut vault = Memory::default();
+        super::super::set_profile(&path, "ops", Some("7"), Some(TOKEN)).expect("fixture");
+        secure_with_vault(&path, "ops", &vault).expect("secure");
+        let before = Config::load(&path).expect("protected");
+        let handle = before.profiles["ops"].owned_handle().expect("scoped");
+        let mut update = before.clone();
+        let other = TOKEN.replace('a', "c");
+        update.profiles.get_mut("ops").expect("profile").token = other.clone();
+        vault.fail_remove = true;
+        let warning = update
+            .save_with_vault(&path, &before, "ops", false, &vault)
+            .expect_err("retired entry remains");
+        assert!(warning.configuration_committed());
+        assert!(
+            warning
+                .message()
+                .contains(&format!("config cleanup {handle}"))
+        );
+        for secret in [TOKEN, &other, &before.profiles["ops"].token] {
+            assert!(!warning.message().contains(secret));
+        }
+        let after = Config::load(&path).expect("rotation committed");
+        assert!(
+            after.profiles["ops"]
+                .read_from(&path, &vault)
+                .expect("replacement")
+                == other
+        );
+        assert!(cleanup_with_vault(&path, &handle, &vault).is_err());
+        vault.fail_remove = false;
+        let active = after.profiles["ops"].owned_handle().expect("active");
+        assert!(cleanup_with_vault(&path, &active, &vault).is_err());
+        Config::default().save(&other_path).expect("other config");
+        cleanup_with_vault(&other_path, &handle, &vault).expect("scoped to other file");
+        assert_eq!(vault.entries.borrow().len(), 2);
+        cleanup_with_vault(&path, &handle, &vault).expect("retry");
+        cleanup_with_vault(&path, &handle, &vault).expect("idempotent");
+        assert_eq!(vault.entries.borrow().len(), 1);
+        assert_eq!(after, Config::load(&path).expect("unchanged"));
+        vault.fail_remove = true;
+        let warning = Config::default()
+            .save_with_vault(&path, &after, "ops", false, &vault)
+            .expect_err("removed with warning");
+        assert!(warning.configuration_committed());
+        assert!(Config::load(&path).expect("committed").profiles.is_empty());
+        vault.fail_remove = false;
+        cleanup_with_vault(&path, &active, &vault).expect("cleanup");
+        assert!(vault.entries.borrow().is_empty());
         fs::remove_dir_all(dir).expect("cleanup");
     }
 }

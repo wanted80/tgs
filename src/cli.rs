@@ -219,6 +219,13 @@ pub enum Invocation {
     Document(SendArgs, PathBuf),
     /// Request protected storage during guided setup.
     KeyringSetup(SetupArgs),
+    /// Retry retirement of an unused, path-scoped keyring credential.
+    Cleanup {
+        /// Configuration whose change produced the warning.
+        config: Option<PathBuf>,
+        /// Opaque cleanup code from the warning.
+        handle: String,
+    },
     /// Protect an existing saved profile.
     SecureProfile {
         /// Explicit configuration path, if supplied.
@@ -741,6 +748,17 @@ fn parse_config(values: &[String]) -> Result<Invocation, TgsError> {
             ConfigAction::Remove {
                 profile: one_profile(&positional, "config remove")?,
             }
+        }
+        "cleanup" => {
+            no_set_flags()?;
+            let [handle] = positional.as_slice() else {
+                return Err(TgsError::usage("config cleanup requires one cleanup code"));
+            };
+            crate::config::validate_handle(handle)?;
+            return Ok(Invocation::Cleanup {
+                config,
+                handle: handle.clone(),
+            });
         }
         "secure" => {
             no_set_flags()?;

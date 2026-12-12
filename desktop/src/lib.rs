@@ -74,6 +74,7 @@ enum Event {
     Tested(SuccessReport),
     Saved(SetupTest),
     Removed,
+    CleanupPending(String),
     Setup(Box<NewProfile>, Option<TgsError>),
 }
 
@@ -231,10 +232,11 @@ impl Desktop {
                 self.saved = Some(Arc::new(saved));
                 self.finish_profile_change();
             }
+            Ok(Event::CleanupPending(warning)) => {
+                self.notice = warning;
+                self.finish_profile_change();
+            }
             Ok(Event::Removed) => {
-                if self.selected.as_ref() == Some(&self.form.name) {
-                    self.selected = None;
-                }
                 self.notice = format!("Removed local profile ‘{}’.", self.form.name);
                 self.finish_profile_change();
             }
@@ -243,10 +245,17 @@ impl Desktop {
     }
 
     fn finish_profile_change(&mut self) {
+        if self.form.confirm_remove && self.selected.as_ref() == Some(&self.form.name) {
+            self.selected = None;
+        }
         self.form = SetupForm::default();
         match config::profiles_for_environment(&self.environment) {
             Ok(profiles) => self.profiles = profiles,
-            Err(error) => self.notice = error.to_string(),
+            Err(error) => {
+                self.profiles.clear();
+                self.notice
+                    .push_str(&format!(" Could not reload profiles. {error}"));
+            }
         }
     }
 

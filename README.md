@@ -153,6 +153,8 @@ For credential storage, use `tgs setup --keyring`, select **Store token in the O
 
 New keyring entries belong to the resolved configuration file path. A symlink to that file works. If you move or copy the file, use `tgs config set PROFILE --config PATH` at the new location to enter the token again at the hidden prompt. Removing or rotating a copied profile leaves the original credential alone. `tgs config secure PROFILE` checks an existing credential and upgrades early, shared references. Older shared entries remain in the keyring because other copies may still need them.
 
+If the keyring becomes unavailable after a profile change, the CLI exits successfully with a warning and desktop reloads the saved profiles. Unlock the keyring and run `tgs config cleanup CODE` with the code shown in the warning. Use the same `--config PATH` if you supplied one. The command checks for active references before removing the retired entry. You can repeat it safely.
+
 For unattended jobs, supply `TGS_TOKEN` and `TGS_CHAT_ID` through the runner’s secret store or configure the account running the job. A desktop keyring may be unavailable in a background session.
 
 ### Exit codes and receipts

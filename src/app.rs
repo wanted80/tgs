@@ -92,17 +92,28 @@ pub fn run_with_base(
     } else {
         cli::parse_invocation_os(arguments)?
     };
-    match invocation {
+    let result = match invocation {
         Invocation::Command(command) => execute_with_base(command, environment, io, api_base),
         Invocation::Document(args, path) => send(args, Some(&path), environment, io, api_base),
         Invocation::KeyringSetup(args) => {
             crate::setup::execute_with_storage(&args, true, environment, io, api_base)
+        }
+        Invocation::Cleanup { config, handle } => {
+            let path = resolve_config_path(config.as_deref(), environment)?;
+            config::cleanup(&path, &handle)?;
+            write_line(io, "Keyring cleanup complete for this configuration.")
         }
         Invocation::SecureProfile { config, profile } => {
             let path = resolve_config_path(config.as_deref(), environment)?;
             config::secure_profile(&path, &profile)?;
             write_line(io, &format!("profile `{profile}` uses the OS keyring"))
         }
+    };
+    match result {
+        Err(warning) if warning.configuration_committed() => {
+            write_line(io, &format!("Warning: {warning}"))
+        }
+        other => other,
     }
 }
 

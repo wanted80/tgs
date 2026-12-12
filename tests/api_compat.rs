@@ -59,3 +59,21 @@ fn extensions_cannot_silently_lose_an_attachment_or_keyring_request() {
         ));
     }
 }
+
+#[test]
+fn cleanup_requires_one_valid_code_and_the_extended_interface() {
+    let code = "ab".repeat(32);
+    let args = ["config", "cleanup", &code, "--config", "profiles.json"].map(String::from);
+    assert!(parse(args.clone()).is_err());
+    assert!(
+        matches!(parse_invocation(args), Ok(Invocation::Cleanup { config: Some(_), handle }) if handle == code)
+    );
+    for invalid in [
+        String::new(),
+        "a".repeat(63),
+        "G".repeat(64),
+        "a".repeat(65),
+    ] {
+        assert!(parse_invocation(["config".into(), "cleanup".into(), invalid]).is_err());
+    }
+}

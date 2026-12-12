@@ -149,7 +149,8 @@ const CONFIG: &str = page!(
 These commands do not contact Telegram. For normal onboarding, use tgs setup.
     init [PROFILE]              Create an empty profile (default name: default)
     set PROFILE                 Update a token and/or destination
-    secure PROFILE              Move a saved token to the OS keyring
+    secure PROFILE              Move or verify a token in the OS keyring
+    cleanup CODE                Retry a keyring cleanup warning
     list                        List saved profiles
     show [PROFILE]              Show saved metadata, never a token value
     use PROFILE                 Select the default profile
@@ -207,9 +208,13 @@ pub(crate) fn for_arguments(values: &[String]) -> Option<&'static str> {
             "edit a saved profile",
             "USAGE:\n    tgs config set PROFILE [--chat-id ID] [--token-stdin] [--config PATH]\n\nUpdates a destination and/or token without contacting Telegram. With no\ndestination option, reads a hidden token; --token-stdin reads it from stdin.\nOmitted fields are preserved. Use -- before option-like profile names.\n"
         ),
+        ("config", "cleanup") => page!(
+            "retry keyring cleanup",
+            "USAGE:\n    tgs config cleanup CODE [--config PATH]\n\nUse the code from the warning and the original configuration path.\nActive credentials are protected. Repeating a completed cleanup is safe.\n"
+        ),
         ("config", "secure") => page!(
             "protect a saved token",
-            "USAGE:\n    tgs config secure PROFILE [--config PATH]\n\nMove a saved token to the OS keyring. Future token updates retain this protection.\n"
+            "USAGE:\n    tgs config secure PROFILE [--config PATH]\n\nMove a saved token to the OS keyring or verify an existing keyring entry.\n"
         ),
         ("config", "show") => page!(
             "show saved profile metadata",

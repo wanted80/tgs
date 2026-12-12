@@ -56,6 +56,17 @@ impl Config {
         self.save_checked(path, None, |_| Ok(()))
     }
 
+    // A retry must check live references and retire the credential under the
+    // same lock as profile changes. Never operate on a missing or invalid file.
+    pub(super) fn with_locked_snapshot(
+        path: &Path,
+        action: impl FnOnce(&Path, &Self) -> Result<(), TgsError>,
+    ) -> Result<(), TgsError> {
+        let target = storage_target(path)?;
+        let _lock = lock_directory(parent_directory(&target))?;
+        action(&target, &Self::read_file(&target)?)
+    }
+
     // Compare and replace under the same OS lock so two tgs writers cannot both
     // accept a stale snapshot. No lock is held during prompts or network calls.
     pub(crate) fn save_if_unchanged(&self, path: &Path, initial: &Self) -> Result<(), TgsError> {
@@ -78,10 +89,7 @@ impl Config {
                 "configuration exceeds the 1 MiB size limit",
             ));
         }
-        let parent = path
-            .parent()
-            .filter(|value| !value.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
+        let parent = parent_directory(path);
         let mut directory = fs::DirBuilder::new();
         directory.recursive(true);
         #[cfg(unix)]
@@ -152,6 +160,12 @@ fn storage_target(path: &Path) -> Result<PathBuf, TgsError> {
             error.kind()
         ))),
     }
+}
+
+pub(super) fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|value| !value.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
 }
 
 fn validate_storage_path(path: &Path) -> Result<(), TgsError> {

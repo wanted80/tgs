@@ -448,3 +448,21 @@ fn removing_default_confirms_exact_replacement_and_allows_cancellation() {
     assert_eq!(replacement("team").replacement_default(), None);
     std::fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn cleanup_warning_reloads_profiles_and_drops_the_old_form() {
+    for removing in [false, true] {
+        let mut app = app_with_result(Ok(Event::CleanupPending(
+            "Saved with cleanup warning".into(),
+        )));
+        app.profiles.push(("old".into(), true));
+        app.form.name = "old".into();
+        app.form.confirm_remove = removing;
+        app.selected = Some("old".into());
+        app.poll(&egui::Context::default());
+        assert_eq!(app.selected.is_none(), removing);
+        assert!(app.profiles.is_empty());
+        assert!(app.form.name.is_empty() && !app.form.confirm_remove);
+        assert!(app.notice.contains("cleanup warning"));
+    }
+}

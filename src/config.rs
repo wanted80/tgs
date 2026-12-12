@@ -3,6 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 mod credentials;
+pub(crate) use credentials::{cleanup, validate_handle};
 mod storage;
 
 use serde::{Deserialize, Serialize};

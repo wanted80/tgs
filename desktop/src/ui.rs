@@ -178,6 +178,9 @@ impl Desktop {
                     self.start(ui.ctx(), Operation::Save, move |_| {
                         Ok(match setup.save_for_test() {
                             Ok(saved) => Event::Saved(saved),
+                            Err(warning) if warning.configuration_committed() => {
+                                Event::CleanupPending(warning.to_string())
+                            }
                             Err(error) => Event::Setup(setup, Some(error)),
                         })
                     });
@@ -225,8 +228,12 @@ impl Desktop {
                 if ui.button(action).clicked() {
                     let edit = Arc::clone(edit);
                     self.invalidate_edited_destination();
-                    self.start(ui.ctx(), Operation::Save, move |_| {
-                        edit.remove().map(|()| Event::Removed)
+                    self.start(ui.ctx(), Operation::Save, move |_| match edit.remove() {
+                        Ok(()) => Ok(Event::Removed),
+                        Err(warning) if warning.configuration_committed() => {
+                            Ok(Event::CleanupPending(warning.to_string()))
+                        }
+                        Err(error) => Err(error),
                     });
                 } else if ui.button("Cancel").clicked() {
                     self.form.confirm_remove = false;
