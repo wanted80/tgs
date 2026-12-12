@@ -95,7 +95,9 @@ jobs:
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
+          AUDITED_REVISION: ${{ needs.preflight.outputs.revision }}
         run: |
+          [[ "$(git rev-parse HEAD)" == "$AUDITED_REVISION" ]]
           cargo build --workspace --bins --release --locked --target "$TARGET"
           mkdir dist
           suffix=''
@@ -103,7 +105,7 @@ jobs:
           cp "target/$TARGET/release/tgs$suffix" "target/$TARGET/release/tgs-desktop$suffix" LICENSE README.md dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: unsigned-${{ matrix.target }}
+          name: unsigned-${{ matrix.target }}-${{ needs.preflight.outputs.revision }}
           path: dist/
           if-no-files-found: error
           overwrite: true
@@ -112,7 +114,7 @@ jobs:
   # Use a fresh runner without a checkout. Cargo build scripts never see
   # release credentials, the signing material or a write-capable token.
   upload:
-    needs: build
+    needs: [preflight, build]
     permissions:
       contents: write
       id-token: write
@@ -121,11 +123,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       TARGET: ${{ matrix.target }}
+      AUDITED_REVISION: ${{ needs.preflight.outputs.revision }}
       RELEASE_TAG: ${{ inputs.tag }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: unsigned-${{ matrix.target }}
+          name: unsigned-${{ matrix.target }}-${{ needs.preflight.outputs.revision }}
           path: dist
       - name: Restore executable permissions
         if: runner.os != 'Windows'
@@ -205,13 +208,64 @@ jobs:
               sha256sum "$archive" > "$archive.sha256"
             fi
           done
+      # On a manual retry the workflow SHA is main, while the build used
+      # the preflight tag commit. Record the two identities separately.
+      - name: Describe the audited release source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$AUDITED_REVISION" =~ ^[0-9a-f]{40}$ ]]
+          repo="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          workflow=${GITHUB_WORKFLOW_REF#"$GITHUB_REPOSITORY/"}
+          jq -n --arg repo "$repo" --arg revision "$AUDITED_REVISION" \
+            --arg tag "$RELEASE_TAG" --arg target "$TARGET" \
+            --arg path "${workflow%@*}" --arg ref "$GITHUB_REF" --arg workflowSha "$GITHUB_WORKFLOW_SHA" \
+            --arg invocation "$repo/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" '
+            {
+              buildDefinition: {
+                buildType: "https://actions.github.io/buildtypes/workflow/v1",
+                externalParameters: {
+                  workflow: {repository: $repo, path: $path, ref: $ref},
+                  tag: $tag, target: $target
+                },
+                internalParameters: {github: {workflow_sha: $workflowSha}},
+                resolvedDependencies: [{
+                  uri: ("git+" + $repo + "@refs/tags/" + $tag),
+                  digest: {gitCommit: $revision}
+                }]
+              },
+              runDetails: {
+                builder: {id: ($repo + "/.github/workflows/release.yml@" + $ref)},
+                metadata: {invocationId: $invocation}
+              }
+            }' > "$RUNNER_TEMP/provenance.json"
       - name: Sign provenance for executables and archives
+        id: provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
+          predicate-type: https://slsa.dev/provenance/v1
+          predicate-path: ${{ runner.temp }}/provenance.json
           subject-path: |
             dist/tgs*
             tgs*-${{ inputs.tag }}-${{ matrix.target }}.*
           create-storage-record: false
+      - name: Verify the signed source before upload
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          source_uri="git+$GITHUB_SERVER_URL/$GITHUB_REPOSITORY@refs/tags/$RELEASE_TAG"
+          for file in dist/tgs* tgs*-"$RELEASE_TAG-$TARGET".*; do
+            gh attestation verify "$file" --bundle "$BUNDLE" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --format json |
+              jq -se --arg uri "$source_uri" --arg revision "$AUDITED_REVISION" --arg target "$TARGET" '
+                any(.[][]; .verificationResult.statement.predicate.buildDefinition |
+                  .externalParameters.target == $target and
+                  .resolvedDependencies == [{uri: $uri, digest: {gitCommit: $revision}}])
+              ' > /dev/null
+          done
       - name: Upload to the draft
         shell: bash
         env:

@@ -107,6 +107,8 @@ To enable native code signing, configure the corresponding repository secrets fo
 | macOS | `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `MACOS_SIGNING_IDENTITY` for a Developer ID Application certificate |
 | Windows | `WINDOWS_CERTIFICATE_PFX_BASE64`, `WINDOWS_CERTIFICATE_PASSWORD` for an Authenticode certificate with a private key |
 
+On a retry, the workflow may run at a newer commit on `main`. The build checks its checkout against the audited revision. Each signed SLSA statement names the release tag and commit in `buildDefinition.resolvedDependencies` and records the workflow commit separately. The upload job verifies the signed bundle for every file against the audited source and target. Run `python3 .github/tests/provenance.py` with Bash and jq to test this offline.
+
 Without that platform’s secrets, the job still generates attestations. Partial credentials or a failed signature check block publication. The macOS step signs the executables with a timestamp and hardened runtime. It does not submit them for notarization. Keep certificates and passwords out of the repository, workflow logs and artifacts.
 
 ### Publish the CLI to crates.io
