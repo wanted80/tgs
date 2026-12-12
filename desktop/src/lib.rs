@@ -9,7 +9,7 @@ use tgs_cli::{
     error::TgsError,
     guided::{GuidedSender, Preview},
     output::SuccessReport,
-    setup::{DestinationChoice, NewProfile, SetupTest},
+    setup::{DestinationChoice, NewProfile, ProfileEdit, SetupTest},
     telegram::{API_BASE, TelegramClient},
 };
 
@@ -56,6 +56,8 @@ struct SetupForm {
     method: Method,
     secure: bool,
     chat: String,
+    editing: Option<Arc<ProfileEdit>>,
+    confirm_remove: bool,
 }
 
 // A receipt ends the credential snapshot. Wait until there is another draft
@@ -70,6 +72,8 @@ enum Event {
     Preview(Preview),
     Sent(SuccessReport),
     Tested(SuccessReport),
+    Saved(SetupTest),
+    Removed,
     Setup(Box<NewProfile>, Option<TgsError>),
 }
 
@@ -79,6 +83,7 @@ enum Operation {
     Send,
     Pair,
     Verify,
+    Save,
 }
 
 impl Operation {
@@ -87,6 +92,7 @@ impl Operation {
             Self::Preview => "Checking destination…",
             Self::Send => "Sending message…",
             Self::Pair => "Checking Telegram…",
+            Self::Save => "Updating profiles…",
             Self::Verify => "Verifying bot…",
         }
     }
@@ -211,7 +217,54 @@ impl Desktop {
                 self.notice = error.map(|error| error.to_string()).unwrap_or_default();
                 self.setup = Some(setup);
             }
+            Ok(Event::Saved(saved)) => {
+                self.saved = Some(Arc::new(saved));
+                self.finish_profile_change();
+            }
+            Ok(Event::Removed) => {
+                if self.selected.as_ref() == Some(&self.form.name) {
+                    self.selected = None;
+                }
+                self.notice = format!("Removed local profile ‘{}’.", self.form.name);
+                self.finish_profile_change();
+            }
             Err(error) => self.notice = delivery_error(&error),
+        }
+    }
+
+    fn finish_profile_change(&mut self) {
+        self.form = SetupForm::default();
+        match config::profiles_for_environment(&self.environment) {
+            Ok(profiles) => self.profiles = profiles,
+            Err(error) => self.notice = error.to_string(),
+        }
+    }
+
+    // Never keep using the old credentials after replacing or removing a
+    // profile. Require a deliberate refresh before redirecting an existing draft.
+    fn invalidate_edited_destination(&mut self) {
+        if matches!(&self.destination, DraftDestination::Ready(sender) if sender.profile() == self.form.name)
+        {
+            self.destination = DraftDestination::Unavailable;
+        }
+    }
+
+    fn edit_profile(&mut self, name: Option<String>) {
+        self.notice.clear();
+        self.form = SetupForm::default();
+        if let Some(name) = name {
+            match ProfileEdit::load(&self.environment, &name) {
+                Ok(edit) => {
+                    self.form.name = name;
+                    self.form.secure = edit.uses_keyring();
+                    if let Some(chat) = edit.chat_id() {
+                        self.form.chat = chat.to_owned();
+                        self.form.method = Method::Known;
+                    }
+                    self.form.editing = Some(Arc::new(edit));
+                }
+                Err(error) => self.notice = error.to_string(),
+            }
         }
     }
 
@@ -228,7 +281,7 @@ impl Desktop {
     }
 
     fn leave_setup(&mut self, ctx: &egui::Context) {
-        self.form.token.clear();
+        self.form = SetupForm::default();
         self.setup = None;
         self.notice.clear();
         // An existing draft keeps its original recipient.

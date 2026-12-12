@@ -344,8 +344,15 @@ pub fn use_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
 /// Removes a profile and selects the first remaining profile when necessary.
 pub fn remove_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
     validate_profile_name(profile)?;
-    let mut config = Config::load_optional(path)?;
-    let initial = config.clone();
+    remove_from_snapshot(path, &Config::load_optional(path)?, profile)
+}
+
+pub(crate) fn remove_from_snapshot(
+    path: &Path,
+    initial: &Config,
+    profile: &str,
+) -> Result<(), TgsError> {
+    let mut config = initial.clone();
     if config.profiles.remove(profile).is_none() {
         return Err(TgsError::config(format!(
             "profile `{profile}` does not exist"
@@ -354,7 +361,7 @@ pub fn remove_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
     if config.default_profile.as_deref() == Some(profile) {
         config.default_profile = config.profiles.keys().next().cloned();
     }
-    config.save_change(path, &initial, profile, false)
+    config.save_change(path, initial, profile, false)
 }
 
 /// Move a saved token to the OS keyring. This never copies environment credentials.

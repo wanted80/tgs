@@ -433,6 +433,81 @@ enum DestinationStep {
     Confirm(BotChat),
 }
 
+/// A saved profile opened for editing. All edits, including removal, are
+/// conditional on the configuration still matching this snapshot.
+pub struct ProfileEdit {
+    path: std::path::PathBuf,
+    initial: Config,
+    name: String,
+}
+
+impl ProfileEdit {
+    /// Open a local profile without resolving any environment overrides.
+    pub fn load(environment: &Environment, name: &str) -> Result<Self, TgsError> {
+        crate::config::validate_profile_name(name)?;
+        let path = resolve_config_path(None, environment)?;
+        let initial = Config::load(&path)?;
+        if !initial.profiles.contains_key(name) {
+            return Err(TgsError::config("profile no longer exists"));
+        }
+        Ok(Self {
+            path,
+            initial,
+            name: name.into(),
+        })
+    }
+
+    /// The saved destination, if configured.
+    pub fn chat_id(&self) -> Option<&str> {
+        self.initial.profiles.get(&self.name)?.chat_id.as_deref()
+    }
+
+    /// A protected profile always stays protected.
+    pub fn uses_keyring(&self) -> bool {
+        self.initial
+            .profiles
+            .get(&self.name)
+            .is_some_and(Profile::uses_keyring)
+    }
+
+    /// Verify a replacement or reuse the saved token if the field is empty.
+    /// The caller still has to confirm and save the resulting destination.
+    pub fn verify(
+        &self,
+        replacement: String,
+        choice: DestinationChoice<'_>,
+        client: &TelegramClient,
+    ) -> Result<NewProfile, TgsError> {
+        if Config::load(&self.path)? != self.initial {
+            return Err(TgsError::config(
+                "configuration changed; reopen the profile",
+            ));
+        }
+        let token = if replacement.is_empty() {
+            self.initial
+                .profiles
+                .get(&self.name)
+                .ok_or_else(|| TgsError::config("profile no longer exists"))?
+                .saved_token()?
+        } else {
+            replacement
+        };
+        NewProfile::verify(
+            self.path.clone(),
+            self.initial.clone(),
+            self.name.clone(),
+            token,
+            choice,
+            client,
+        )
+    }
+
+    /// Remove only the local profile after explicit confirmation.
+    pub fn remove(&self) -> Result<(), TgsError> {
+        crate::config::remove_from_snapshot(&self.path, &self.initial, &self.name)
+    }
+}
+
 /// A verified bot and an unsaved profile. Dropping it cancels setup. The token
 /// and initial configuration stay private throughout pairing and confirmation.
 pub struct NewProfile {
@@ -456,16 +531,27 @@ impl NewProfile {
         client: &TelegramClient,
     ) -> Result<Self, TgsError> {
         crate::config::validate_profile_name(&name)?;
-        crate::config::validate_token(&token)?;
-        if let DestinationChoice::Chat(id) = choice {
-            crate::config::validate_chat_id(id)?;
-        }
         let path = resolve_config_path(None, environment)?;
         let initial = Config::load_optional(&path)?;
         if initial.profiles.contains_key(&name) {
             return Err(TgsError::usage(
                 "choose a new profile name; this one already exists",
             ));
+        }
+        Self::verify(path, initial, name, token, choice, client)
+    }
+
+    fn verify(
+        path: std::path::PathBuf,
+        initial: Config,
+        name: String,
+        token: String,
+        choice: DestinationChoice<'_>,
+        client: &TelegramClient,
+    ) -> Result<Self, TgsError> {
+        crate::config::validate_token(&token)?;
+        if let DestinationChoice::Chat(id) = choice {
+            crate::config::validate_chat_id(id)?;
         }
         let identity = client.get_me(&token)?;
         let step = match choice {

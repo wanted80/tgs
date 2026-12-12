@@ -171,16 +171,16 @@ impl Desktop {
                     "Save this destination for profile ‘{}’?",
                     self.form.name
                 ));
-                if ui.add(primary_button("Save profile")).clicked() {
-                    match setup.save_for_test() {
-                        Ok(saved) => {
-                            self.saved = Some(Arc::new(saved));
-                            self.setup = None;
-                            self.form = SetupForm::default();
-                            self.notice.clear();
-                        }
-                        Err(error) => self.notice = error.to_string(),
-                    }
+                if ui.add(primary_button("Save profile")).clicked()
+                    && let Some(setup) = self.setup.take()
+                {
+                    self.invalidate_edited_destination();
+                    self.start(ui.ctx(), Operation::Save, move |_| {
+                        Ok(match setup.save_for_test() {
+                            Ok(saved) => Event::Saved(saved),
+                            Err(error) => Event::Setup(setup, Some(error)),
+                        })
+                    });
                     return;
                 }
             }
@@ -190,14 +190,57 @@ impl Desktop {
             }
             return;
         }
-        let name_label = ui.label("New profile name");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.form.name)
-                .id_salt("setup-name")
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(name_label.id);
-        let token_label = ui.label("Bot token");
+        if !self.profiles.is_empty() {
+            let current = self.form.editing.as_ref().map(|_| self.form.name.clone());
+            let mut selected = current.clone();
+            egui::ComboBox::from_id_salt("edit-profile")
+                .selected_text(current.as_deref().unwrap_or("New profile"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut selected, None, "New profile");
+                    for (name, _) in &self.profiles {
+                        ui.selectable_value(&mut selected, Some(name.clone()), name);
+                    }
+                });
+            if selected != current {
+                self.edit_profile(selected);
+            }
+        }
+        let editing = self.form.editing.is_some();
+        if let Some(edit) = &self.form.editing {
+            if self.form.confirm_remove {
+                ui.label(format!(
+                    "Remove ‘{}’ from this computer? The Telegram bot will remain active.",
+                    self.form.name
+                ));
+                if ui.button("Confirm removal").clicked() {
+                    let edit = Arc::clone(edit);
+                    self.invalidate_edited_destination();
+                    self.start(ui.ctx(), Operation::Save, move |_| {
+                        edit.remove().map(|()| Event::Removed)
+                    });
+                } else if ui.button("Cancel").clicked() {
+                    self.form.confirm_remove = false;
+                }
+                return;
+            }
+            if ui.button("Remove local profile").clicked() {
+                self.form.confirm_remove = true;
+                return;
+            }
+        } else {
+            let name_label = ui.label("New profile name");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.form.name)
+                    .id_salt("setup-name")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(name_label.id);
+        }
+        let token_label = ui.label(if editing {
+            "Bot token (leave blank to keep saved token)"
+        } else {
+            "Bot token"
+        });
         let mut password = egui::TextEdit::singleline(&mut self.form.token)
             .id(token_id())
             .password(true)
@@ -207,7 +250,15 @@ impl Desktop {
         // Password masking alone leaves plaintext history in the shared egui context.
         password.state.clear_undoer();
         password.state.store(ui.ctx(), token_id());
-        ui.checkbox(&mut self.form.secure, "Store token in the OS keyring");
+        let protected = self
+            .form
+            .editing
+            .as_ref()
+            .is_some_and(|edit| edit.uses_keyring());
+        ui.add_enabled(
+            !protected,
+            egui::Checkbox::new(&mut self.form.secure, "Store token in the OS keyring"),
+        );
         ui.hyperlink_to(
             "Get a token with /newbot in BotFather",
             "https://t.me/BotFather",
@@ -227,7 +278,7 @@ impl Desktop {
             );
         }
         let ready = !self.form.name.is_empty()
-            && !self.form.token.is_empty()
+            && (editing || !self.form.token.is_empty())
             && (self.form.method != Method::Known || !self.form.chat.is_empty());
         if ui
             .add_enabled(ready, primary_button("Verify bot"))
@@ -236,6 +287,7 @@ impl Desktop {
             let env = self.environment.clone();
             let name = self.form.name.clone();
             let token = self.form.token.clone();
+            let edit = self.form.editing.clone();
             let method = self.form.method;
             let secure = self.form.secure;
             let chat = self.form.chat.clone();
@@ -245,8 +297,11 @@ impl Desktop {
                     Method::Group => DestinationChoice::Group,
                     Method::Known => DestinationChoice::Chat(&chat),
                 };
-                let setup =
-                    NewProfile::begin(&env, name, token, choice, client)?.with_keyring(secure);
+                let setup = match edit {
+                    Some(edit) => edit.verify(token, choice, client)?,
+                    None => NewProfile::begin(&env, name, token, choice, client)?,
+                }
+                .with_keyring(secure);
                 Ok(Event::Setup(Box::new(setup), None))
             });
         }
@@ -267,12 +322,11 @@ impl eframe::App for Desktop {
 
 impl Desktop {
     pub(super) fn render(&mut self, ui: &mut egui::Ui) {
-        // Keep the process alive through a multi-part send so a normal window
-        // close cannot silently interrupt delivery between Telegram requests.
+        // Finish a multi-part send or atomic profile update before closing.
         if self
             .job
             .as_ref()
-            .is_some_and(|job| job.operation == Operation::Send)
+            .is_some_and(|job| matches!(job.operation, Operation::Send | Operation::Save))
             && ui.ctx().input(|input| input.viewport().close_requested())
         {
             ui.ctx()

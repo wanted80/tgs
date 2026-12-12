@@ -207,3 +207,33 @@ fn file_only_draft_survives_failure_and_clears_after_delivery() {
     app.poll();
     assert!(!app.has_draft());
 }
+
+#[test]
+fn changing_an_unrelated_profile_preserves_the_draft_and_its_verified_recipient() {
+    let server = support::server(vec![("200 OK", CHAT)]);
+    let mut app = app_with_result(Err(TgsError::telegram("unused")));
+    local_profile(&mut app, &server.base);
+    let preview =
+        GuidedSender::preview(Some("office"), &app.environment, &app.client).expect("preview");
+    app.job = app_with_result(Ok(Event::Preview(preview))).job;
+    app.poll();
+    app.form.name = "home".into();
+    app.invalidate_edited_destination();
+    assert!(matches!(app.destination, DraftDestination::Ready(_)));
+    app.form.name = "office".into();
+    app.invalidate_edited_destination();
+    assert!(matches!(app.destination, DraftDestination::Unavailable));
+    assert!(app.has_draft());
+}
+
+#[test]
+fn leaving_a_removal_confirmation_clears_the_form_without_discarding_the_draft() {
+    let mut app = app_with_result(Err(TgsError::telegram("unused")));
+    app.poll();
+    app.form.name = "office".into();
+    app.form.confirm_remove = true;
+    app.form.token = "harmless marker".into();
+    app.leave_setup(&egui::Context::default());
+    assert!(app.form.name.is_empty() && app.form.token.is_empty() && !app.form.confirm_remove);
+    assert!(app.has_draft());
+}
