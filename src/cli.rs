@@ -262,24 +262,30 @@ const OPTIONS_WITH_VALUES: [&str; 15] = [
     "--output",
 ];
 
+// Help, version and error mode must skip the same option values, including
+// values that look like flags. Inspect native strings before Unicode validation.
+fn standalone_options<T: AsRef<std::ffi::OsStr>>(
+    arguments: &[T],
+) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut cursor = arguments.iter();
+    std::iter::from_fn(move || {
+        let option = cursor.next()?.as_ref().to_str().unwrap_or_default();
+        if option == "--" {
+            return None;
+        }
+        let value = if OPTIONS_WITH_VALUES.contains(&option) {
+            cursor.next().and_then(|v| v.as_ref().to_str())
+        } else {
+            None
+        };
+        Some((option, value))
+    })
+    .fuse()
+}
+
 /// Detects an explicit JSON output request even when another argument is invalid.
 pub fn wants_json_errors(arguments: &[OsString]) -> bool {
-    let mut index = 0;
-    while index < arguments.len() {
-        let value = arguments[index].to_str().unwrap_or("");
-        if value == "--" {
-            break;
-        }
-        if value == "--output" && arguments.get(index + 1).is_some_and(|v| v == "json") {
-            return true;
-        }
-        index += if OPTIONS_WITH_VALUES.contains(&value) {
-            2
-        } else {
-            1
-        };
-    }
-    false
+    standalone_options(arguments).any(|pair| pair == ("--output", Some("json")))
 }
 
 /// Parses process arguments excluding the executable name.
@@ -298,77 +304,55 @@ pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
 
 /// Parses Unicode arguments excluding the executable name.
 pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, TgsError> {
-    let mut values: Vec<String> = arguments.into_iter().collect();
-    if contains_standalone_flag(&values, &["-h", "--help"]) {
+    let values: Vec<String> = arguments.into_iter().collect();
+    if standalone_options(&values).any(|(flag, _)| matches!(flag, "-h" | "--help")) {
         return Ok(crate::help::for_arguments(&values).map_or(Command::Help, Command::HelpFor));
     }
-    if contains_standalone_flag(&values, &["-V", "--version"]) {
+    if standalone_options(&values).any(|(flag, _)| matches!(flag, "-V" | "--version")) {
         return Ok(Command::Version);
     }
     if matches!(values.first().map(String::as_str), Some("setup" | "status")) {
         return parse_onboarding(&values);
     }
     if values.first().map(String::as_str) == Some("config") {
-        values.remove(0);
-        return parse_config(&values).map(Command::Config);
+        return parse_config(&values[1..]).map(Command::Config);
     }
     if values.first().map(String::as_str) == Some("bot") {
-        values.remove(0);
-        return parse_bot(&values).map(Command::Bot);
+        return parse_bot(&values[1..]).map(Command::Bot);
     }
     let explicit = values.first().is_some_and(|v| v == "send");
     parse_send(&values[usize::from(explicit)..], explicit).map(Command::Send)
-}
-
-fn contains_standalone_flag(values: &[String], flags: &[&str]) -> bool {
-    let mut index = 0;
-    while index < values.len() {
-        let value = values[index].as_str();
-        if value == "--" {
-            return false;
-        }
-        if flags.contains(&value) {
-            return true;
-        }
-        index += if OPTIONS_WITH_VALUES.contains(&value) {
-            2
-        } else {
-            1
-        };
-    }
-    false
 }
 
 fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
     let setup = values.first().is_some_and(|v| v == "setup");
     let mut args = SetupArgs::default();
     let mut output = OutputMode::Text;
-    let mut index = 1;
-    while index < values.len() {
-        match values[index].as_str() {
+    let mut cursor = values.iter();
+    let _command = cursor.next();
+    while let Some(value) = cursor.next() {
+        match value.as_str() {
             "--" => {
-                let remaining = &values[index + 1..];
+                let remaining = cursor.as_slice();
                 if remaining.len() > 1 || (args.profile.is_some() && !remaining.is_empty()) {
                     return Err(TgsError::usage("specify only one profile"));
                 }
                 args.profile = args.profile.or_else(|| remaining.first().cloned());
                 break;
             }
-            "--config" => args.config = Some(next_value(values, &mut index, "--config")?.into()),
+            "--config" => args.config = Some(next_value(&mut cursor, "--config")?.into()),
             "--profile" => {
                 if args.profile.is_some() {
                     return Err(TgsError::usage("specify only one profile"));
                 }
-                args.profile = Some(next_value(values, &mut index, "--profile")?);
+                args.profile = Some(next_value(&mut cursor, "--profile")?);
             }
-            "--chat-id" if setup => {
-                args.chat_id = Some(next_value(values, &mut index, "--chat-id")?)
-            }
+            "--chat-id" if setup => args.chat_id = Some(next_value(&mut cursor, "--chat-id")?),
             "--group" if setup => args.group = true,
             "--keyring" if setup => args.keyring = true,
             "--qr" if setup => args.qr = true,
             "--output" if !setup => {
-                output = match next_value(values, &mut index, "--output")?.as_str() {
+                output = match next_value(&mut cursor, "--output")?.as_str() {
                     "text" => OutputMode::Text,
                     "json" => OutputMode::Json,
                     _ => return Err(TgsError::usage("status output must be text or json")),
@@ -384,7 +368,6 @@ fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
                 args.profile = Some(value.to_owned());
             }
         }
-        index += 1;
     }
     if let Some(profile) = args.profile.as_deref() {
         crate::config::validate_profile_name(profile)?;
@@ -422,22 +405,21 @@ fn profile_options(values: &[String]) -> Result<ProfileOptions, TgsError> {
     let mut positional = Vec::new();
     let mut chat_id = None;
     let mut token_stdin = false;
-    let mut index = 0;
-    while index < values.len() {
-        match values[index].as_str() {
+    let mut cursor = values.iter();
+    while let Some(value) = cursor.next() {
+        match value.as_str() {
             "--" => {
-                positional.extend(values[index + 1..].iter().cloned());
+                positional.extend(cursor.cloned());
                 break;
             }
-            "--config" => config = Some(next_value(values, &mut index, "--config")?.into()),
-            "--chat-id" => chat_id = Some(next_value(values, &mut index, "--chat-id")?),
+            "--config" => config = Some(next_value(&mut cursor, "--config")?.into()),
+            "--chat-id" => chat_id = Some(next_value(&mut cursor, "--chat-id")?),
             "--token-stdin" => token_stdin = true,
             value if value.starts_with('-') => {
                 return Err(TgsError::usage("unknown option; use --help"));
             }
             value => positional.push(value.to_owned()),
         }
-        index += 1;
     }
 
     validate_config_path(config.as_deref())?;
@@ -543,18 +525,14 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
 fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
     let mut result = SendArgs::default();
     let mut positional = Vec::new();
-    let mut index = 0;
-    let mut options = true;
-    while index < values.len() {
-        let value = &values[index];
-        if options && value == "--" {
-            options = false;
-            index += 1;
-            continue;
+    let mut cursor = values.iter();
+    while let Some(value) = cursor.next() {
+        if value == "--" {
+            positional.extend(cursor.cloned());
+            break;
         }
-        if !options || !value.starts_with('-') || value == "-" {
+        if !value.starts_with('-') || value == "-" {
             if !explicit
-                && options
                 && positional.is_empty()
                 && matches!(
                     value.as_str(),
@@ -566,59 +544,55 @@ fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
                 ));
             }
             positional.push(value.clone());
-            index += 1;
             continue;
         }
         match value.as_str() {
             "-h" | "--help" => return Err(TgsError::usage("use `tgs --help` for usage")),
             "-m" | "--message" => {
-                let text = next_value(values, &mut index, value)?;
+                let text = next_value(&mut cursor, value)?;
                 set_source(&mut result.source, MessageSource::Message(text))?;
             }
             "-f" | "--file" => {
-                let path = next_value(values, &mut index, value)?;
+                let path = next_value(&mut cursor, value)?;
                 set_source(&mut result.source, MessageSource::File(path.into()))?;
             }
             "--attach" => {
-                let path = next_value(values, &mut index, value)?;
+                let path = next_value(&mut cursor, value)?;
                 if path.is_empty() || result.attachment.is_some() {
                     return Err(TgsError::usage("provide one attachment path"));
                 }
                 result.attachment = Some(path.into());
             }
-            "--profile" => result.profile = Some(next_value(values, &mut index, value)?),
-            "--chat-id" => result.chat_id = Some(next_value(values, &mut index, value)?),
-            "--config" => result.config = Some(next_value(values, &mut index, value)?.into()),
-            "--source" => result.label_source = Some(next_value(values, &mut index, value)?),
-            "--device" => result.device = Some(next_value(values, &mut index, value)?),
+            "--profile" => result.profile = Some(next_value(&mut cursor, value)?),
+            "--chat-id" => result.chat_id = Some(next_value(&mut cursor, value)?),
+            "--config" => result.config = Some(next_value(&mut cursor, value)?.into()),
+            "--source" => result.label_source = Some(next_value(&mut cursor, value)?),
+            "--device" => result.device = Some(next_value(&mut cursor, value)?),
             "--no-label" => result.no_label = true,
             "--parse-mode" => {
-                result.parse_mode = next_value(values, &mut index, value)?.parse()?;
+                result.parse_mode = next_value(&mut cursor, value)?.parse()?;
             }
             "--silent" => result.silent = true,
             "--no-preview" => result.no_preview = true,
             "--protect" => result.protect = true,
             "--topic" => {
-                result.topic = Some(parse_number(
-                    &next_value(values, &mut index, value)?,
-                    value,
-                )?);
+                result.topic = Some(parse_number(&next_value(&mut cursor, value)?, value)?);
                 if result.topic.is_some_and(|topic| topic <= 0) {
                     return Err(TgsError::usage("--topic must be greater than zero"));
                 }
             }
             "--timeout" => {
-                result.timeout = parse_number(&next_value(values, &mut index, value)?, value)?;
+                result.timeout = parse_number(&next_value(&mut cursor, value)?, value)?;
                 crate::telegram::validate_timeout(result.timeout)?;
             }
             "--max-chunks" => {
-                result.max_chunks = parse_number(&next_value(values, &mut index, value)?, value)?;
+                result.max_chunks = parse_number(&next_value(&mut cursor, value)?, value)?;
                 if result.max_chunks == 0 {
                     return Err(TgsError::usage("--max-chunks must be greater than zero"));
                 }
             }
             "--output" => {
-                result.output = match next_value(values, &mut index, value)?.as_str() {
+                result.output = match next_value(&mut cursor, value)?.as_str() {
                     "silent" => OutputMode::Silent,
                     "text" => OutputMode::Text,
                     "json" => OutputMode::Json,
@@ -632,7 +606,6 @@ fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
             "--verbose" => result.output = OutputMode::Text,
             _ => return Err(TgsError::usage("unknown option; use --help")),
         }
-        index += 1;
     }
     if !positional.is_empty() {
         set_source(
@@ -751,10 +724,9 @@ fn validate_config_path(path: Option<&std::path::Path>) -> Result<(), TgsError> 
     }
 }
 
-fn next_value(values: &[String], index: &mut usize, option: &str) -> Result<String, TgsError> {
-    *index += 1;
-    values
-        .get(*index)
+fn next_value(cursor: &mut std::slice::Iter<'_, String>, option: &str) -> Result<String, TgsError> {
+    cursor
+        .next()
         .cloned()
         .ok_or_else(|| TgsError::usage(format!("missing value for {option}")))
 }
@@ -789,6 +761,29 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn attachment_paths_and_literal_text_are_never_standalone_flags() {
+        for path in ["--help", "--version", "--output", "--"] {
+            let Command::Send(send) =
+                parse(args(&["--attach", path, "--", "--help"])).expect("send")
+            else {
+                panic!("unexpected command");
+            };
+            assert_eq!(send.attachment.as_deref(), Some(std::path::Path::new(path)));
+            assert_eq!(
+                send.source,
+                Some(MessageSource::Positional("--help".into()))
+            );
+        }
+        let native = |args: &[&str]| args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(!wants_json_errors(&native(&[
+            "--attach", "--output", "json"
+        ])));
+        assert!(wants_json_errors(&native(&[
+            "--attach", "--", "--output", "json"
+        ])));
     }
 
     #[test]
