@@ -88,7 +88,12 @@ fn optional_setup_test_receipt_preserves_an_existing_draft() {
 #[path = "../../tests/support/mod.rs"]
 mod support;
 
-fn frame(app: &mut Desktop, ctx: &egui::Context, time: f64, events: Vec<egui::Event>) {
+fn frame(
+    app: &mut Desktop,
+    ctx: &egui::Context,
+    time: f64,
+    events: Vec<egui::Event>,
+) -> Vec<egui::epaint::ClippedShape> {
     let input = egui::RawInput {
         time: Some(time),
         screen_rect: Some(egui::Rect::from_min_size(
@@ -100,6 +105,7 @@ fn frame(app: &mut Desktop, ctx: &egui::Context, time: f64, events: Vec<egui::Ev
     };
     let mut output = ctx.run_ui(input, |ui| app.render(ui));
     output.textures_delta.clear();
+    output.shapes
 }
 
 fn undo() -> egui::Event {
@@ -236,4 +242,111 @@ fn leaving_a_removal_confirmation_clears_the_form_without_discarding_the_draft()
     app.leave_setup(&egui::Context::default());
     assert!(app.form.name.is_empty() && app.form.token.is_empty() && !app.form.confirm_remove);
     assert!(app.has_draft());
+}
+
+// Find the painted label rather than assuming fixed widget coordinates or fonts.
+fn click(app: &mut Desktop, ctx: &egui::Context, time: f64, label: &str) {
+    frame(app, ctx, time, vec![]);
+    let shapes = frame(app, ctx, time + 0.2, vec![]);
+    let pos = shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing label {label}"));
+    let button = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(
+        app,
+        ctx,
+        time + 0.3,
+        vec![egui::Event::PointerMoved(pos), button(true)],
+    );
+    frame(app, ctx, time + 0.4, vec![button(false)]);
+}
+
+fn finish_job(app: &mut Desktop) {
+    let job = app.job.take().expect("started background operation");
+    let result = job
+        .result
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("operation completed");
+    app.job = app_with_result(result).job;
+    app.poll();
+}
+
+#[test]
+fn profile_switch_preserves_a_draft_and_retry_sends_to_the_new_preview() {
+    let ctx = egui::Context::default();
+    let server = support::server(vec![
+        ("200 OK", CHAT),
+        ("200 OK", CHAT),
+        ("400 Bad Request", r#"{"ok":false,"error_code":400}"#),
+        ("200 OK", r#"{"ok":true,"result":{"message_id":8}}"#),
+    ]);
+    let mut app = app_with_result(Err(TgsError::telegram("unused")));
+    local_profile(&mut app, &server.base);
+    let preview =
+        GuidedSender::preview(None, &app.environment, &app.client).expect("first preview");
+    app.job = app_with_result(Ok(Event::Preview(preview))).job;
+    app.poll();
+    app.profiles.push(("office".into(), false));
+    click(&mut app, &ctx, 0., "Active CLI profile");
+    click(&mut app, &ctx, 1., "office");
+    finish_job(&mut app);
+    assert!(
+        matches!(&app.destination,DraftDestination::Ready(sender) if sender.profile()=="office")
+    );
+    assert_eq!(app.message, "通知\nsecond line");
+    click(&mut app, &ctx, 2., "Send message");
+    finish_job(&mut app);
+    assert_eq!(app.message, "通知\nsecond line");
+    assert!(!app.notice.is_empty());
+    click(&mut app, &ctx, 3., "Send message");
+    finish_job(&mut app);
+    assert!(!app.has_draft());
+    assert!(app.notice.contains("office"));
+    assert_eq!(
+        *server.methods.lock().expect("requests"),
+        ["getChat", "getChat", "sendMessage", "sendMessage"]
+    );
+    let requests = server.bodies.lock().expect("messages");
+    assert_eq!(requests[2], requests[3]);
+}
+
+#[test]
+fn cancelling_a_verified_profile_clears_the_token_and_never_saves() {
+    let ctx = egui::Context::default();
+    let server = support::server(vec![
+        (
+            "200 OK",
+            r#"{"ok":true,"result":{"id":42,"is_bot":true,"first_name":"Demo Bot"}}"#,
+        ),
+        ("200 OK", CHAT),
+    ]);
+    let mut app = app_with_result(Ok(Event::Preview(Preview::NeedsSetup("demo"))));
+    app.message.clear();
+    app.poll();
+    let path = std::env::temp_dir()
+        .join(format!("tgs-no-write-{}", std::process::id()))
+        .join("config.json");
+    app.environment =
+        Environment::from_os_values([("TGS_CONFIG".into(), path.clone().into_os_string())]);
+    app.client = Arc::new(TelegramClient::new(&server.base, 2).expect("local client"));
+    app.form.method = Method::Known;
+    app.form.chat = "7".into();
+    app.form.token = format!("{:06}:{}", 0, "a".repeat(35));
+    click(&mut app, &ctx, 0., "Verify bot");
+    finish_job(&mut app);
+    assert!(app.setup.is_some() && app.form.token.is_empty());
+    click(&mut app, &ctx, 1., "Cancel setup");
+    assert!(app.setup.is_none() && app.form.token.is_empty());
+    assert!(!path.exists());
 }
