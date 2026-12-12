@@ -11,6 +11,10 @@ use tgs_cli::telegram::{SendOptions, Sleeper, TelegramClient};
 use tgs_cli::{Environment, send_message_with_base};
 
 mod support;
+
+fn fixture_token() -> String {
+    format!("{:06}:{}", 0, "a".repeat(35))
+}
 use support::{server, stalled_server};
 
 #[derive(Clone, Default)]
@@ -33,7 +37,9 @@ fn server_shutdown_does_not_require_all_expected_requests() {
 fn empty_script_records_and_rejects_an_unexpected_request() {
     let server = server(vec![]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
-    let error = client.get_me("fixture").expect_err("unscripted request");
+    let error = client
+        .get_me(&fixture_token())
+        .expect_err("unscripted request");
     assert!(error.message().contains("500"));
     assert_eq!(
         server.methods.lock().expect("methods").as_slice(),
@@ -100,7 +106,12 @@ fn sends_typed_json_and_reads_message_id() {
     )]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
     let ids = client
-        .send_chunks("token", "@alerts", &["hello".to_owned()], &options())
+        .send_chunks(
+            &fixture_token(),
+            "@alerts",
+            &["hello".to_owned()],
+            &options(),
+        )
         .expect("send");
     assert_eq!(ids, [42]);
     let body: serde_json::Value =
@@ -213,7 +224,7 @@ fn retries_only_429_twice_and_honors_retry_after() {
     ]);
     let sleeper = RecordingSleeper::default();
     let client = TelegramClient::with_sleeper(&server.base, 2, sleeper.clone()).expect("client");
-    let result = client.send_chunks("token", "1", &["hello".to_owned()], &options());
+    let result = client.send_chunks(&fixture_token(), "1", &["hello".to_owned()], &options());
     assert_eq!(result.expect("retry success"), [9]);
     assert_eq!(
         *sleeper.0.lock().expect("sleeps"),
@@ -229,7 +240,7 @@ fn does_not_retry_server_errors() {
     )]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
     let error = client
-        .send_chunks("token", "1", &["hello".to_owned()], &options())
+        .send_chunks(&fixture_token(), "1", &["hello".to_owned()], &options())
         .expect_err("server failure");
     assert!(error.message().contains("500"));
     assert_eq!(server.bodies.lock().expect("bodies").len(), 1);
@@ -243,7 +254,7 @@ fn rejects_retry_waits_above_cap() {
     )]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
     let error = client
-        .send_chunks("token", "1", &["hello".to_owned()], &options())
+        .send_chunks(&fixture_token(), "1", &["hello".to_owned()], &options())
         .expect_err("wait cap");
     assert!(error.message().contains("maximum allowed"));
 }
@@ -253,7 +264,7 @@ fn malformed_response_is_actionable() {
     let server = server(vec![("200 OK", "not-json")]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
     let error = client
-        .send_chunks("token", "1", &["hello".to_owned()], &options())
+        .send_chunks(&fixture_token(), "1", &["hello".to_owned()], &options())
         .expect_err("malformed");
     assert!(error.message().contains("unreadable response"));
     assert!(error.delivery_unknown());
@@ -269,7 +280,12 @@ fn missing_receipt_preserves_confirmed_ids_and_flags_the_next_part_as_unknown() 
     ]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
     let error = client
-        .send_chunks("token", "1", &["first".into(), "second".into()], &options())
+        .send_chunks(
+            &fixture_token(),
+            "1",
+            &["first".into(), "second".into()],
+            &options(),
+        )
         .expect_err("missing receipt");
     let mut json = Vec::new();
     error.write_to(&mut json, true).expect("report");
@@ -293,7 +309,7 @@ fn reports_partial_delivery() {
     let client = TelegramClient::new(&server.base, 2).expect("client");
     let error = client
         .send_chunks(
-            "token",
+            &fixture_token(),
             "1",
             &["first".to_owned(), "second".to_owned()],
             &options(),
@@ -306,7 +322,7 @@ fn reports_partial_delivery() {
 
 #[test]
 fn redacts_token_from_api_descriptions() {
-    let token = "123:super-secret";
+    let token = &fixture_token();
     let body = format!(r#"{{"ok":false,"error_code":400,"description":"invalid {token}"}}"#);
     let server = server(vec![("400 Bad Request", &body)]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
@@ -322,7 +338,7 @@ fn timeout_is_reported_without_an_automatic_retry() {
     let server = stalled_server();
     let client = TelegramClient::new(&server.base, 1).expect("client");
     let error = client
-        .send_chunks("token", "1", &["hello".to_owned()], &options())
+        .send_chunks(&fixture_token(), "1", &["hello".to_owned()], &options())
         .expect_err("timeout");
     assert!(error.message().contains("request timed out"));
     assert!(error.delivery_unknown());
@@ -339,7 +355,7 @@ fn get_me_returns_live_identity() {
         r#"{"ok":true,"result":{"id":42,"is_bot":true,"first_name":"Deploy","last_name":"Bot","username":"deploy_bot"}}"#,
     )]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
-    let identity = client.get_me("token").expect("identity");
+    let identity = client.get_me(&fixture_token()).expect("identity");
     assert_eq!(identity.id, 42);
     assert_eq!(identity.display_name, "Deploy Bot");
     assert_eq!(identity.username.as_deref(), Some("deploy_bot"));
@@ -361,7 +377,7 @@ fn get_updates_returns_deduplicated_safe_recent_chats() {
         }"#,
     )]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
-    let chats = client.recent_chats("token").expect("recent chats");
+    let chats = client.recent_chats(&fixture_token()).expect("recent chats");
     assert_eq!(chats.len(), 3);
     assert_eq!(chats[0].id, -100123);
     assert_eq!(chats[0].kind, "channel");
@@ -379,7 +395,9 @@ fn get_updates_rejects_output_control_characters_and_redacts_errors() {
         "{\"ok\":true,\"result\":[{\"message\":{\"chat\":{\"id\":1,\"type\":\"private\",\"first_name\":\"bad\\nname\"}}}]}",
     )]);
     let client = TelegramClient::new(&malformed.base, 2).expect("client");
-    let error = client.recent_chats("token").expect_err("control character");
+    let error = client
+        .recent_chats(&fixture_token())
+        .expect_err("control character");
     assert_eq!(
         error.message(),
         "Telegram getUpdates returned invalid chat metadata"
@@ -413,7 +431,7 @@ fn get_me_rejects_malformed_and_non_bot_responses() {
     let client = TelegramClient::new(&malformed.base, 2).expect("client");
     assert!(
         client
-            .get_me("token")
+            .get_me(&fixture_token())
             .expect_err("malformed")
             .message()
             .contains("unreadable")
@@ -426,7 +444,7 @@ fn get_me_rejects_malformed_and_non_bot_responses() {
     let client = TelegramClient::new(&non_bot.base, 2).expect("client");
     assert!(
         client
-            .get_me("token")
+            .get_me(&fixture_token())
             .expect_err("non-bot")
             .message()
             .contains("invalid bot identity")
@@ -439,7 +457,7 @@ fn get_me_rejects_malformed_and_non_bot_responses() {
     let client = TelegramClient::new(&unsafe_name.base, 2).expect("client");
     assert_eq!(
         client
-            .get_me("token")
+            .get_me(&fixture_token())
             .expect_err("unsafe display name")
             .message(),
         "Telegram getMe returned an invalid bot identity"
@@ -453,7 +471,7 @@ fn get_me_reports_http_failures() {
         r#"{"ok":false,"error_code":503,"description":"temporarily unavailable"}"#,
     )]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
-    let error = client.get_me("token").expect_err("HTTP failure");
+    let error = client.get_me(&fixture_token()).expect_err("HTTP failure");
     assert!(error.message().contains("503"));
 }
 
@@ -461,7 +479,7 @@ fn get_me_reports_http_failures() {
 fn get_me_timeout_is_explicit() {
     let server = stalled_server();
     let client = TelegramClient::new(&server.base, 1).expect("client");
-    let error = client.get_me("token").expect_err("timeout");
+    let error = client.get_me(&fixture_token()).expect_err("timeout");
     assert!(error.message().contains("request timed out"));
     assert_eq!(
         server.methods.lock().expect("methods").as_slice(),
@@ -483,7 +501,7 @@ fn pairing_ignores_unrelated_edited_wrong_chat_and_bot_messages() {
     let client = TelegramClient::new(&server.base, 2).expect("client");
     assert!(
         client
-            .find_pairing("token", "current-code", "review_bot", false)
+            .find_pairing(&fixture_token(), "current-code", "review_bot", false)
             .expect("scan")
             .is_none()
     );
@@ -509,7 +527,7 @@ fn pairing_accepts_only_explicit_human_senders() {
         let server = server(vec![("200 OK", &payload)]);
         let client = TelegramClient::new(&server.base, 2).expect("client");
         let chat = client
-            .find_pairing("token", "current-code", "review_bot", false)
+            .find_pairing(&fixture_token(), "current-code", "review_bot", false)
             .expect("scan");
         assert_eq!(chat.map(|chat| chat.id), accepted.then_some(7));
         assert_eq!(server.bodies.lock().expect("body")[0], "{}");
@@ -528,7 +546,7 @@ fn pairing_rejects_ambiguous_chats_and_full_queues_without_consuming_updates() {
         let server = server(vec![("200 OK", &body)]);
         let client = TelegramClient::new(&server.base, 2).expect("client");
         let error = client
-            .find_pairing("token", "code", "review_bot", false)
+            .find_pairing(&fixture_token(), "code", "review_bot", false)
             .expect_err("reject");
         assert!(error.message().contains(expected));
         assert_eq!(server.bodies.lock().expect("body")[0], "{}");
@@ -544,16 +562,15 @@ fn setup_transport_rejects_malformed_metadata_and_redacts_remote_errors() {
     ] {
         let server = server(vec![("200 OK", body)]);
         let client = TelegramClient::new(&server.base, 2).expect("client");
-        assert!(client.inspect_chat("token", "1").is_err());
+        assert!(client.inspect_chat(&fixture_token(), "1").is_err());
     }
-    let server = server(vec![(
-        "403 Forbidden",
-        r#"{"ok":false,"description":"bad token-secret"}"#,
-    )]);
+    let token = fixture_token();
+    let body = format!(r#"{{"ok":false,"description":"bad {token}"}}"#);
+    let server = server(vec![("403 Forbidden", &body)]);
     let client = TelegramClient::new(&server.base, 2).expect("client");
-    let error = client.has_webhook("token-secret").expect_err("reject");
+    let error = client.has_webhook(&token).expect_err("reject");
     assert_eq!(error.exit_code(), 4);
-    assert!(!error.message().contains("token-secret"));
+    assert!(!error.message().contains(&token));
 }
 
 #[test]
@@ -598,7 +615,7 @@ fn pairing_accepts_default_or_message_filters_and_rejects_malformed_filters() {
         let server = server(vec![("200 OK", &response)]);
         TelegramClient::new(&server.base, 2)
             .expect("client")
-            .check_pairing("token")
+            .check_pairing(&fixture_token())
             .expect("pairing available");
         assert_eq!(server.bodies.lock().expect("body").as_slice(), ["{}"]);
         assert_eq!(
@@ -612,8 +629,113 @@ fn pairing_accepts_default_or_message_filters_and_rejects_malformed_filters() {
     )]);
     let error = TelegramClient::new(&server.base, 2)
         .expect("client")
-        .check_pairing("token")
+        .check_pairing(&fixture_token())
         .expect_err("malformed");
     assert_eq!(error.exit_code(), 4);
     assert!(!error.message().contains("PRIVATE_MARKER"));
+}
+
+#[test]
+fn transport_preflights_every_chunk_and_option_before_the_first_request() {
+    let server = server(vec![]);
+    let client = TelegramClient::new(&server.base, 2).expect("client");
+    let token = fixture_token();
+    for invalid in [
+        String::new(),
+        "a".repeat(4097),
+        "bad\0".to_owned(),
+        "\u{200b}".into(),
+    ] {
+        let error = client
+            .send_chunks(&token, "7", &["ok".into(), invalid], &options())
+            .expect_err("invalid part");
+        assert_eq!(error.exit_code(), 2);
+        assert!(error.delivered_message_ids().is_empty());
+    }
+    for (secret, chat, topic) in [
+        ("invalid", "7", None),
+        (&token, "0", None),
+        (&token, "7", Some(0)),
+    ] {
+        let opts = SendOptions {
+            message_thread_id: topic,
+            ..options()
+        };
+        assert_eq!(
+            client
+                .send_chunks(secret, chat, &["hi".into()], &opts)
+                .expect_err("invalid")
+                .exit_code(),
+            2
+        );
+    }
+    assert!(client.send_chunks(&token, "7", &[], &options()).is_err());
+    for tail in ["!", "😀", "\nx"] {
+        let text = format!("{}{tail}", "x".repeat(4096));
+        let opts = SendOptions {
+            parse_mode: ParseMode::Html,
+            ..options()
+        };
+        assert_eq!(
+            client
+                .send_chunks(&token, "7", std::slice::from_ref(&text), &opts)
+                .expect_err("literal overflow")
+                .exit_code(),
+            2
+        );
+        assert!(tgs_cli::split::prepare_message(&text, ParseMode::Html, 1).is_err());
+    }
+}
+
+#[test]
+fn ambiguous_receipts_never_retry_or_lose_earlier_ids() {
+    for (status, body) in [
+        (
+            "429 Too Many Requests",
+            r#"{"ok":true,"result":{"message_id":12},"parameters":{"retry_after":0}}"#,
+        ),
+        (
+            "429 Too Many Requests",
+            r#"{"ok":false,"error_code":400,"parameters":{"retry_after":0}}"#,
+        ),
+        (
+            "502 Bad Gateway",
+            r#"{"ok":true,"result":{"message_id":12}}"#,
+        ),
+        ("200 OK", r#"{"ok":false,"result":{"message_id":12}}"#),
+        ("200 OK", r#"{"ok":true,"result":{"message_id":-2}}"#),
+    ] {
+        let server = server(vec![
+            ("200 OK", r#"{"ok":true,"result":{"message_id":11}}"#),
+            (status, body),
+        ]);
+        let client = TelegramClient::new(&server.base, 2).expect("client");
+        let err = client
+            .send_chunks(
+                &fixture_token(),
+                "7",
+                &["one".into(), "two".into()],
+                &options(),
+            )
+            .expect_err("ambiguous");
+        assert!(err.delivery_unknown());
+        assert_eq!(err.delivered_message_ids(), [11]);
+        assert_eq!(server.methods.lock().expect("methods").len(), 2);
+    }
+}
+
+#[test]
+fn a_numeric_chat_lookup_cannot_change_the_selected_recipient() {
+    let server = server(vec![(
+        "200 OK",
+        r#"{"ok":true,"result":{"id":8,"type":"private"}}"#,
+    )]);
+    let client = TelegramClient::new(&server.base, 2).expect("client");
+    assert_eq!(
+        client
+            .inspect_chat(&fixture_token(), "7")
+            .expect_err("different chat")
+            .exit_code(),
+        4
+    );
 }

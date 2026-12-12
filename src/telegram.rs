@@ -90,6 +90,7 @@ impl<S: Sleeper> TelegramClient<S> {
         method: &'static str,
         body: &impl Serialize,
     ) -> Result<T, TgsError> {
+        crate::config::validate_token(token)?;
         let url = format!("{}/bot{token}/{method}", self.api_base);
         let mut response = self
             .agent
@@ -124,6 +125,11 @@ impl<S: Sleeper> TelegramClient<S> {
         crate::config::validate_chat_id(chat_id)?;
         let chat: UpdateChat =
             self.inspect(token, "getChat", &serde_json::json!({ "chat_id": chat_id }))?;
+        if chat_id.parse::<i64>().is_ok_and(|id| id != chat.id) {
+            return Err(TgsError::telegram(
+                "Telegram returned a different chat than requested",
+            ));
+        }
         chat.into_bot_chat(token)
     }
 
@@ -216,7 +222,19 @@ impl<S: Sleeper> TelegramClient<S> {
         sleeper: S,
     ) -> Result<Self, TgsError> {
         validate_timeout(timeout_seconds)?;
-        let config = ureq::Agent::config_builder()
+        let mut builder = ureq::Agent::config_builder();
+        // Keep local fixture traffic on loopback even with process-wide proxies.
+        if let Ok(uri) = api_base.parse::<ureq::http::Uri>()
+            && let Some(host) = uri.host()
+            && (host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback()))
+        {
+            builder = builder.proxy(None);
+        }
+        let config = builder
             .timeout_global(Some(Duration::from_secs(timeout_seconds)))
             .http_status_as_error(false)
             .max_redirects(0)
@@ -236,6 +254,17 @@ impl<S: Sleeper> TelegramClient<S> {
         chunks: &[String],
         options: &SendOptions,
     ) -> Result<Vec<i64>, TgsError> {
+        crate::config::validate_token(token)?;
+        crate::config::validate_chat_id(chat_id)?;
+        if options.message_thread_id.is_some_and(|id| id <= 0) {
+            return Err(TgsError::usage("--topic must be greater than zero"));
+        }
+        if chunks.is_empty() {
+            return Err(TgsError::usage("at least one message chunk is required"));
+        }
+        for chunk in chunks {
+            crate::split::validate_chunk(chunk, options.parse_mode)?;
+        }
         let mut delivered = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             match self.send_one(token, chat_id, chunk, options) {
@@ -247,32 +276,7 @@ impl<S: Sleeper> TelegramClient<S> {
     }
 
     fn fetch_identity(&self, token: &str) -> Result<BotIdentity, TgsError> {
-        let url = format!("{}/bot{token}/getMe", self.api_base);
-        let mut response = self
-            .agent
-            .get(&url)
-            .call()
-            .map_err(|error| request_failure("getMe", error))?;
-        let status = response.status().as_u16();
-        let envelope: GetMeResponse = response.body_mut().read_json().map_err(|_| {
-            TgsError::telegram(format!(
-                "Telegram getMe returned an unreadable response (HTTP {status})"
-            ))
-        })?;
-        if !(200..300).contains(&status) || !envelope.ok {
-            let code = envelope.error_code.unwrap_or(i64::from(status));
-            let description = envelope
-                .description
-                .as_deref()
-                .map(|value| redact(value, token))
-                .unwrap_or_else(|| "request rejected".to_owned());
-            return Err(TgsError::telegram(format!(
-                "Telegram getMe error {code}: {description}"
-            )));
-        }
-        let user = envelope.result.ok_or_else(|| {
-            TgsError::telegram("Telegram getMe success response omitted bot identity")
-        })?;
+        let user: GetMeUser = self.inspect(token, "getMe", &serde_json::json!({}))?;
         if user.id <= 0
             || !user.is_bot
             || user.first_name.trim().is_empty()
@@ -307,33 +311,8 @@ impl<S: Sleeper> TelegramClient<S> {
     }
 
     fn fetch_recent_chats(&self, token: &str) -> Result<Vec<BotChat>, TgsError> {
-        let url = format!("{}/bot{token}/getUpdates", self.api_base);
-        let mut response = self
-            .agent
-            .get(&url)
-            .call()
-            .map_err(|error| request_failure("getUpdates", error))?;
-        let status = response.status().as_u16();
-        let envelope: GetUpdatesResponse = response.body_mut().read_json().map_err(|_| {
-            TgsError::telegram(format!(
-                "Telegram getUpdates returned an unreadable response (HTTP {status})"
-            ))
-        })?;
-        if !(200..300).contains(&status) || !envelope.ok {
-            let code = envelope.error_code.unwrap_or(i64::from(status));
-            let description = envelope
-                .description
-                .as_deref()
-                .map(|value| redact(value, token))
-                .unwrap_or_else(|| "request rejected".to_owned());
-            return Err(TgsError::telegram(format!(
-                "Telegram getUpdates error {code}: {description}"
-            )));
-        }
-
-        let updates = envelope.result.ok_or_else(|| {
-            TgsError::telegram("Telegram getUpdates success response omitted updates")
-        })?;
+        let updates: Vec<TelegramUpdate> =
+            self.inspect(token, "getUpdates", &serde_json::json!({}))?;
         let mut chats = BTreeMap::new();
         for update in updates {
             let TelegramUpdate {
@@ -371,7 +350,6 @@ impl<S: Sleeper> TelegramClient<S> {
         text: &str,
         options: &SendOptions,
     ) -> Result<i64, TgsError> {
-        let url = format!("{}/bot{token}/sendMessage", self.api_base);
         let request = SendMessageRequest {
             chat_id,
             text,
@@ -384,24 +362,46 @@ impl<S: Sleeper> TelegramClient<S> {
             message_thread_id: options.message_thread_id,
         };
 
+        self.send_with_retry(token, "sendMessage", |url| {
+            self.agent.post(url).send_json(&request)
+        })
+    }
+
+    fn send_with_retry(
+        &self,
+        token: &str,
+        method: &'static str,
+        mut post: impl FnMut(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<i64, TgsError> {
+        let url = format!("{}/bot{token}/{method}", self.api_base);
         for attempt in 0..=MAX_RETRIES {
-            let mut response = self
-                .agent
-                .post(&url)
-                .send_json(&request)
-                .map_err(send_failure)?;
+            let mut response = post(&url).map_err(send_failure)?;
             let status = response.status().as_u16();
             let envelope: TelegramResponse = response.body_mut().read_json().map_err(|_| {
                 let error = TgsError::telegram(format!(
                     "Telegram returned an unreadable response (HTTP {status})"
                 ));
-                if (400..500).contains(&status) {
+                if (400..500).contains(&status) && status != 429 {
                     error
                 } else {
                     error.with_unknown_delivery()
                 }
             })?;
 
+            // A receipt and a rejection in the same response are ambiguous.
+            // Retrying such a POST could duplicate an accepted notification.
+            if (envelope.ok
+                && (!(200..300).contains(&status)
+                    || envelope.error_code.is_some()
+                    || envelope.parameters.is_some()))
+                || (!envelope.ok && envelope.result.is_some())
+                || (status == 429 && envelope.error_code.is_some_and(|code| code != 429))
+            {
+                return Err(TgsError::telegram(
+                    "Telegram returned contradictory delivery information",
+                )
+                .with_unknown_delivery());
+            }
             if status == 429 {
                 let retry_after = envelope
                     .parameters
@@ -438,6 +438,7 @@ impl<S: Sleeper> TelegramClient<S> {
             return envelope
                 .result
                 .map(|message| message.message_id)
+                .filter(|id| *id > 0)
                 .ok_or_else(|| {
                     TgsError::telegram("Telegram success response omitted message_id")
                         .with_unknown_delivery()
@@ -535,28 +536,12 @@ struct ResponseParameters {
 }
 
 #[derive(Deserialize)]
-struct GetMeResponse {
-    ok: bool,
-    result: Option<GetMeUser>,
-    description: Option<String>,
-    error_code: Option<i64>,
-}
-
-#[derive(Deserialize)]
 struct GetMeUser {
     id: i64,
     is_bot: bool,
     first_name: String,
     last_name: Option<String>,
     username: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GetUpdatesResponse {
-    ok: bool,
-    result: Option<Vec<TelegramUpdate>>,
-    description: Option<String>,
-    error_code: Option<i64>,
 }
 
 #[derive(Deserialize)]
