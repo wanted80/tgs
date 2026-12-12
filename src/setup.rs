@@ -21,6 +21,16 @@ pub fn execute(
     io: &mut impl Console,
     api_base: &str,
 ) -> Result<(), TgsError> {
+    execute_with_storage(args, false, environment, io, api_base)
+}
+
+pub(crate) fn execute_with_storage(
+    args: &SetupArgs,
+    keyring: bool,
+    environment: &Environment,
+    io: &mut impl Console,
+    api_base: &str,
+) -> Result<(), TgsError> {
     if !io.is_interactive() {
         return Err(TgsError::usage(
             "run `tgs setup` in a terminal; for automation use `tgs bot add PROFILE --token-stdin --chat-id ID`",
@@ -50,7 +60,7 @@ pub fn execute(
         crate::config::validate_chat_id(chat)?;
     }
     let existing = initial.profiles.get(&name);
-    let secure = args.keyring || existing.is_some_and(Profile::uses_keyring);
+    let secure = keyring || existing.is_some_and(Profile::uses_keyring);
     write_line(
         io,
         &format!("Set up Telegram notifications for profile `{name}`."),

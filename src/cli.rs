@@ -34,8 +34,6 @@ pub enum MessageSource {
 pub struct SendArgs {
     /// Explicit message source, or none for piped stdin/help behavior.
     pub source: Option<MessageSource>,
-    /// A single document with an optional plain-text caption.
-    pub attachment: Option<PathBuf>,
     /// Explicit profile override.
     pub profile: Option<String>,
     /// Explicit destination override.
@@ -70,7 +68,6 @@ impl Default for SendArgs {
     fn default() -> Self {
         Self {
             source: None,
-            attachment: None,
             profile: None,
             chat_id: None,
             config: None,
@@ -130,11 +127,6 @@ pub enum ConfigAction {
     /// Removes a profile.
     Remove {
         /// Existing profile to remove.
-        profile: String,
-    },
-    /// Move a saved profile token to the OS keyring.
-    Secure {
-        /// Existing profile.
         profile: String,
     },
     /// Prints the resolved configuration path.
@@ -216,6 +208,37 @@ pub enum Command {
     Version,
 }
 
+/// Complete CLI grammar. The original, exhaustively matchable [`Command`]
+/// and its argument structs remain source-compatible with tgs-cli 1.1.
+#[non_exhaustive]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Invocation {
+    /// A command supported by the original library interface.
+    Command(Command),
+    /// Send a file, with an optional caption from the message source.
+    Document(SendArgs, PathBuf),
+    /// Request protected storage during guided setup.
+    KeyringSetup(SetupArgs),
+    /// Protect an existing saved profile.
+    SecureProfile {
+        /// Explicit configuration path, if supplied.
+        config: Option<PathBuf>,
+        /// Profile to protect.
+        profile: String,
+    },
+}
+
+impl Invocation {
+    fn into_command(self) -> Result<Command, TgsError> {
+        match self {
+            Self::Command(command) => Ok(command),
+            _ => Err(TgsError::usage(
+                "this option requires the extended CLI interface (parse_invocation)",
+            )),
+        }
+    }
+}
+
 /// Guided setup options. Omitted profiles resolve to the default or a single profile.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SetupArgs {
@@ -229,8 +252,6 @@ pub struct SetupArgs {
     pub group: bool,
     /// Render the pairing link as a terminal QR code.
     pub qr: bool,
-    /// Save this token in the OS keyring.
-    pub keyring: bool,
 }
 
 /// Read-only diagnostics for the same credentials used by sends.
@@ -291,6 +312,13 @@ pub fn wants_json_errors(arguments: &[OsString]) -> bool {
 /// Parses process arguments excluding the executable name.
 /// Non-Unicode arguments are rejected without echoing their contents.
 pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command, TgsError> {
+    parse_invocation_os(arguments)?.into_command()
+}
+
+/// Parses all CLI features from native process arguments.
+pub fn parse_invocation_os(
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<Invocation, TgsError> {
     let values = arguments
         .into_iter()
         .map(|value| {
@@ -299,34 +327,44 @@ pub fn parse_os(arguments: impl IntoIterator<Item = OsString>) -> Result<Command
                 .map_err(|_| TgsError::usage("arguments must contain valid Unicode"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    parse(values)
+    parse_invocation(values)
 }
 
-/// Parses Unicode arguments excluding the executable name.
+/// Parses the original command grammar. For extensions use [`parse_invocation`].
 pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, TgsError> {
+    parse_invocation(arguments)?.into_command()
+}
+
+/// Parses all CLI features from Unicode arguments excluding the executable name.
+pub fn parse_invocation(
+    arguments: impl IntoIterator<Item = String>,
+) -> Result<Invocation, TgsError> {
     let values: Vec<String> = arguments.into_iter().collect();
     if standalone_options(&values).any(|(flag, _)| matches!(flag, "-h" | "--help")) {
-        return Ok(crate::help::for_arguments(&values).map_or(Command::Help, Command::HelpFor));
+        return Ok(Invocation::Command(
+            crate::help::for_arguments(&values).map_or(Command::Help, Command::HelpFor),
+        ));
     }
     if standalone_options(&values).any(|(flag, _)| matches!(flag, "-V" | "--version")) {
-        return Ok(Command::Version);
+        return Ok(Invocation::Command(Command::Version));
     }
     if matches!(values.first().map(String::as_str), Some("setup" | "status")) {
         return parse_onboarding(&values);
     }
     if values.first().map(String::as_str) == Some("config") {
-        return parse_config(&values[1..]).map(Command::Config);
+        return parse_config(&values[1..]);
     }
     if values.first().map(String::as_str) == Some("bot") {
-        return parse_bot(&values[1..]).map(Command::Bot);
+        return parse_bot(&values[1..]).map(|bot| Invocation::Command(Command::Bot(bot)));
     }
     let explicit = values.first().is_some_and(|v| v == "send");
-    parse_send(&values[usize::from(explicit)..], explicit).map(Command::Send)
+    parse_send(&values[usize::from(explicit)..], explicit)
 }
 
-fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
+fn parse_onboarding(values: &[String]) -> Result<Invocation, TgsError> {
     let setup = values.first().is_some_and(|v| v == "setup");
     let mut args = SetupArgs::default();
+    let mut keyring = false;
     let mut output = OutputMode::Text;
     let mut cursor = values.iter();
     let _command = cursor.next();
@@ -349,7 +387,7 @@ fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
             }
             "--chat-id" if setup => args.chat_id = Some(next_value(&mut cursor, "--chat-id")?),
             "--group" if setup => args.group = true,
-            "--keyring" if setup => args.keyring = true,
+            "--keyring" if setup => keyring = true,
             "--qr" if setup => args.qr = true,
             "--output" if !setup => {
                 output = match next_value(&mut cursor, "--output")?.as_str() {
@@ -381,14 +419,16 @@ fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
             "--chat-id cannot be combined with --group or --qr",
         ));
     }
-    if setup {
-        Ok(Command::Setup(args))
+    if keyring {
+        Ok(Invocation::KeyringSetup(args))
+    } else if setup {
+        Ok(Invocation::Command(Command::Setup(args)))
     } else {
-        Ok(Command::Status(StatusArgs {
+        Ok(Invocation::Command(Command::Status(StatusArgs {
             profile: args.profile,
             config: args.config,
             output,
-        }))
+        })))
     }
 }
 
@@ -522,8 +562,9 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
     Ok(BotArgs { config, action })
 }
 
-fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
+fn parse_send(values: &[String], explicit: bool) -> Result<Invocation, TgsError> {
     let mut result = SendArgs::default();
+    let mut attachment = None;
     let mut positional = Vec::new();
     let mut cursor = values.iter();
     while let Some(value) = cursor.next() {
@@ -558,10 +599,10 @@ fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
             }
             "--attach" => {
                 let path = next_value(&mut cursor, value)?;
-                if path.is_empty() || result.attachment.is_some() {
+                if path.is_empty() || attachment.is_some() {
                     return Err(TgsError::usage("provide one attachment path"));
                 }
-                result.attachment = Some(path.into());
+                attachment = Some(path.into());
             }
             "--profile" => result.profile = Some(next_value(&mut cursor, value)?),
             "--chat-id" => result.chat_id = Some(next_value(&mut cursor, value)?),
@@ -631,10 +672,13 @@ fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
         crate::config::validate_chat_id(chat_id)?;
     }
     validate_config_path(result.config.as_deref())?;
-    Ok(result)
+    Ok(match attachment {
+        Some(path) => Invocation::Document(result, path),
+        None => Invocation::Command(Command::Send(result)),
+    })
 }
 
-fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
+fn parse_config(values: &[String]) -> Result<Invocation, TgsError> {
     let action_name = values
         .first()
         .ok_or_else(|| TgsError::usage("missing config command; use `tgs --help`"))?;
@@ -700,9 +744,10 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
         }
         "secure" => {
             no_set_flags()?;
-            ConfigAction::Secure {
+            return Ok(Invocation::SecureProfile {
+                config,
                 profile: one_profile(&positional, "config secure")?,
-            }
+            });
         }
         "path" => {
             no_set_flags()?;
@@ -713,7 +758,10 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
             return Err(TgsError::usage("unknown config command; use --help"));
         }
     };
-    Ok(ConfigArgs { config, action })
+    Ok(Invocation::Command(Command::Config(ConfigArgs {
+        config,
+        action,
+    })))
 }
 
 fn validate_config_path(path: Option<&std::path::Path>) -> Result<(), TgsError> {
@@ -766,12 +814,12 @@ mod tests {
     #[test]
     fn attachment_paths_and_literal_text_are_never_standalone_flags() {
         for path in ["--help", "--version", "--output", "--"] {
-            let Command::Send(send) =
-                parse(args(&["--attach", path, "--", "--help"])).expect("send")
+            let Invocation::Document(send, file) =
+                parse_invocation(args(&["--attach", path, "--", "--help"])).expect("send")
             else {
                 panic!("unexpected command");
             };
-            assert_eq!(send.attachment.as_deref(), Some(std::path::Path::new(path)));
+            assert_eq!(file, std::path::Path::new(path));
             assert_eq!(
                 send.source,
                 Some(MessageSource::Positional("--help".into()))

@@ -67,11 +67,9 @@ impl GuidedSender {
         client: &TelegramClient,
     ) -> Result<SuccessReport, TgsError> {
         crate::deliver_message(
-            &SendArgs {
-                attachment: Some(path.to_owned()),
-                ..SendArgs::default()
-            },
+            &SendArgs::default(),
             caption,
+            Some(path),
             &self.credentials,
             self.label.as_ref(),
             client,
@@ -83,6 +81,7 @@ impl GuidedSender {
         crate::deliver_message(
             &SendArgs::default(),
             message,
+            None,
             &self.credentials,
             self.label.as_ref(),
             client,

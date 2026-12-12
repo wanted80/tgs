@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tgs_cli::Environment;
-use tgs_cli::app::{Console, execute_with_base, read_command};
+use tgs_cli::app::{Console, run_with_base};
 use tgs_cli::cli::MessageSource;
 use tgs_cli::config::{Config, Profile};
 use tgs_cli::error::{ErrorKind, TgsError};
@@ -147,10 +147,7 @@ fn execute(
     base: &str,
 ) -> Result<(), TgsError> {
     let args = arguments.iter().map(|s| (*s).into()).collect();
-    if let Some(command) = read_command(args, terminal)? {
-        execute_with_base(command, env, terminal, base)?;
-    }
-    Ok(())
+    run_with_base(args, env, terminal, base)
 }
 
 fn save_profile(path: &Path, name: &str, token: &str, chat: &str) {

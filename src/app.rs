@@ -5,8 +5,8 @@ use std::io::Write;
 
 use crate::Environment;
 use crate::cli::{
-    self, BotAction, BotArgs, Command, ConfigAction, ConfigArgs, MessageSource, OutputMode,
-    SendArgs, StatusArgs,
+    self, BotAction, BotArgs, Command, ConfigAction, ConfigArgs, Invocation, MessageSource,
+    OutputMode, SendArgs, StatusArgs,
 };
 use crate::config::{self, resolve_config_path};
 use crate::error::TgsError;
@@ -68,6 +68,44 @@ pub fn read_command(
     }
 }
 
+/// Runs the full command line, including extensions to the 1.1 command model.
+pub fn run(
+    arguments: Vec<OsString>,
+    environment: &Environment,
+    io: &mut impl Console,
+) -> Result<(), TgsError> {
+    run_with_base(arguments, environment, io, crate::telegram::API_BASE)
+}
+
+/// Runs the full command line with an explicit transport endpoint for offline tests.
+pub fn run_with_base(
+    arguments: Vec<OsString>,
+    environment: &Environment,
+    io: &mut impl Console,
+    api_base: &str,
+) -> Result<(), TgsError> {
+    let invocation = if arguments.is_empty() && io.is_interactive() {
+        let Some(command) = read_command(arguments, io)? else {
+            return Ok(());
+        };
+        Invocation::Command(command)
+    } else {
+        cli::parse_invocation_os(arguments)?
+    };
+    match invocation {
+        Invocation::Command(command) => execute_with_base(command, environment, io, api_base),
+        Invocation::Document(args, path) => send(args, Some(&path), environment, io, api_base),
+        Invocation::KeyringSetup(args) => {
+            crate::setup::execute_with_storage(&args, true, environment, io, api_base)
+        }
+        Invocation::SecureProfile { config, profile } => {
+            let path = resolve_config_path(config.as_deref(), environment)?;
+            config::secure_profile(&path, &profile)?;
+            write_line(io, &format!("profile `{profile}` uses the OS keyring"))
+        }
+    }
+}
+
 /// Runs a command using the official Telegram endpoint.
 pub fn execute(
     command: Command,
@@ -104,24 +142,32 @@ pub fn execute_with_base(
                 write_line(io, &output)
             }
         }
-        Command::Send(args) => {
-            let message = if args.attachment.is_some() && args.source.is_none() {
-                String::new()
-            } else if let Some(text) = io.read_message(
-                args.source.as_ref(),
-                args.parse_mode.input_limit(args.max_chunks),
-            )? {
-                text
-            } else {
-                return write_text(io, cli::HELP);
-            };
-            let report = crate::send_message_with_base(&args, &message, environment, api_base)?;
-            report.write_to(io, args.output)
-        }
+        Command::Send(args) => send(args, None, environment, io, api_base),
         Command::GuidedSend => guided_send(environment, io, api_base),
         Command::Setup(args) => crate::setup::execute(&args, environment, io, api_base),
         Command::Status(args) => crate::setup::status(&args, environment, io, api_base),
     }
+}
+
+fn send(
+    args: SendArgs,
+    attachment: Option<&std::path::Path>,
+    environment: &Environment,
+    io: &mut impl Console,
+    api_base: &str,
+) -> Result<(), TgsError> {
+    let message = if attachment.is_some() && args.source.is_none() {
+        String::new()
+    } else if let Some(text) = io.read_message(
+        args.source.as_ref(),
+        args.parse_mode.input_limit(args.max_chunks),
+    )? {
+        text
+    } else {
+        return write_text(io, cli::HELP);
+    };
+    let report = crate::send_with_base(&args, &message, attachment, environment, api_base)?;
+    report.write_to(io, args.output)
 }
 
 fn guided_send(
@@ -340,10 +386,6 @@ fn execute_config(
         ConfigAction::Remove { profile } => {
             config::remove_profile(&path, &profile)?;
             Ok(format!("removed profile `{profile}`"))
-        }
-        ConfigAction::Secure { profile } => {
-            config::secure_profile(&path, &profile)?;
-            Ok(format!("profile `{profile}` uses the OS keyring"))
         }
         ConfigAction::Path => Ok(path.display().to_string()),
     }

@@ -137,7 +137,17 @@ pub fn send_message_with_base(
     environment: &Environment,
     api_base: &str,
 ) -> Result<SuccessReport, TgsError> {
-    if args.attachment.is_none() || !message.is_empty() {
+    send_with_base(args, message, None, environment, api_base)
+}
+
+fn send_with_base(
+    args: &SendArgs,
+    message: &str,
+    attachment: Option<&std::path::Path>,
+    environment: &Environment,
+    api_base: &str,
+) -> Result<SuccessReport, TgsError> {
+    if attachment.is_none() || !message.is_empty() {
         split::validate_text(message)?;
     }
     telegram::validate_timeout(args.timeout)?;
@@ -157,13 +167,21 @@ pub fn send_message_with_base(
     let credentials = resolve_credentials(args, environment)?;
     let label = resolve_label(args, environment)?;
     let client = TelegramClient::new(api_base, args.timeout)?;
-    deliver_message(args, message, &credentials, label.as_ref(), &client)
+    deliver_message(
+        args,
+        message,
+        attachment,
+        &credentials,
+        label.as_ref(),
+        &client,
+    )
 }
 
 // The menu keeps this snapshot from the destination preview through delivery.
 fn deliver_message(
     args: &SendArgs,
     message: &str,
+    attachment: Option<&std::path::Path>,
     credentials: &Credentials,
     label: Option<&MessageLabel>,
     client: &TelegramClient,
@@ -179,7 +197,7 @@ fn deliver_message(
         Some(label) => label.prepare_message(message, args.parse_mode, limit),
         None => split::prepare_message(message, args.parse_mode, limit),
     };
-    let message_ids = if let Some(path) = &args.attachment {
+    let message_ids = if let Some(path) = attachment {
         if args.parse_mode != split::ParseMode::Plain {
             return Err(TgsError::usage("attachments require plain text"));
         }
