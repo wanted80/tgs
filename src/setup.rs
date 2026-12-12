@@ -520,6 +520,13 @@ impl ProfileEdit {
         )
     }
 
+    /// The new default name and saved destination, if removal would select a
+    /// different profile. Uses the same snapshot as the conditional removal.
+    pub fn replacement_default(&self) -> Option<(&str, Option<&str>)> {
+        let name = self.initial.replacement_default(&self.name)?;
+        Some((name, self.initial.profiles.get(name)?.chat_id.as_deref()))
+    }
+
     /// Remove only the local profile after explicit confirmation.
     pub fn remove(&self) -> Result<(), TgsError> {
         crate::config::remove_from_snapshot(&self.path, &self.initial, &self.name)

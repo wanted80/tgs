@@ -399,3 +399,52 @@ fn cleared_draft_discards_late_preview_before_or_after_new_attachment() {
         );
     }
 }
+
+#[test]
+fn removing_default_confirms_exact_replacement_and_allows_cancellation() {
+    let dir = std::env::temp_dir().join(format!("tgs-remove-default-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("temporary directory");
+    let path = dir.join("config.json");
+    for (name, chat) in [("personal", "7"), ("team", "8"), ("announcements", "9")] {
+        config::set_profile(&path, name, Some(chat), None).expect("profile");
+    }
+    let ctx = egui::Context::default();
+    let mut app = app_with_result(Err(TgsError::config("unused")));
+    app.poll(&ctx);
+    app.environment =
+        Environment::from_os_values([("TGS_CONFIG".into(), path.clone().into_os_string())]);
+    app.page = Page::Connect;
+    app.profiles = config::profiles_for_environment(&app.environment).expect("profiles");
+    app.edit_profile(Some("personal".into()));
+    click(&mut app, &ctx, 0., "Remove local profile");
+    let shapes = frame(&mut app, &ctx, 0.6, vec![]);
+    assert!(shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("‘announcements’ (chat 9)"))));
+    click(&mut app, &ctx, 1., "Cancel");
+    assert_eq!(
+        config::profile_info(&path, None).expect("default").name,
+        "personal"
+    );
+    click(&mut app, &ctx, 2., "Remove local profile");
+    click(&mut app, &ctx, 3., "Remove and switch default");
+    finish_job(&mut app);
+    assert_eq!(
+        config::profile_info(&path, None).expect("default").name,
+        "announcements"
+    );
+    let replacement = |name| ProfileEdit::load(&app.environment, name).expect("edit");
+    assert_eq!(replacement("team").replacement_default(), None);
+    assert_eq!(
+        replacement("announcements").replacement_default(),
+        Some(("team", Some("8")))
+    );
+    let mut ambiguous = config::Config::load(&path).expect("profiles");
+    ambiguous.default_profile = None;
+    ambiguous.save(&path).expect("clear default");
+    assert_eq!(
+        replacement("announcements").replacement_default(),
+        Some(("team", Some("8")))
+    );
+    replacement("announcements").remove().expect("remove");
+    assert_eq!(replacement("team").replacement_default(), None);
+    std::fs::remove_dir_all(dir).expect("cleanup");
+}

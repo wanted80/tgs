@@ -104,6 +104,20 @@ impl Config {
         }
     }
 
+    // A formerly ambiguous selection can also become a sole implicit default.
+    pub(crate) fn replacement_default(&self, removed: &str) -> Option<&str> {
+        if self.default_profile.as_deref() == Some(removed)
+            || (self.default_profile.is_none() && self.profiles.len() == 2)
+        {
+            self.profiles
+                .keys()
+                .find(|name| name.as_str() != removed)
+                .map(String::as_str)
+        } else {
+            None
+        }
+    }
+
     // Make a single implicit selection explicit before inserting a second profile.
     // Preserve intentionally ambiguous configurations until the user chooses.
     pub(crate) fn insert_profile(&mut self, name: &str, profile: Profile) {
@@ -359,7 +373,7 @@ pub(crate) fn remove_from_snapshot(
         )));
     }
     if config.default_profile.as_deref() == Some(profile) {
-        config.default_profile = config.profiles.keys().next().cloned();
+        config.default_profile = initial.replacement_default(profile).map(str::to_owned);
     }
     config.save_change(path, initial, profile, false)
 }

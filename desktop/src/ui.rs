@@ -212,7 +212,17 @@ impl Desktop {
                     "Remove ‘{}’ from this computer? The Telegram bot will remain active.",
                     self.form.name
                 ));
-                if ui.button("Confirm removal").clicked() {
+                let action = if let Some((name, chat)) = edit.replacement_default() {
+                    let destination = chat.map_or_else(
+                        || "no saved destination".to_owned(),
+                        |id| format!("chat {id}"),
+                    );
+                    ui.label(format!("New default profile: ‘{name}’ ({destination})."));
+                    "Remove and switch default"
+                } else {
+                    "Confirm removal"
+                };
+                if ui.button(action).clicked() {
                     let edit = Arc::clone(edit);
                     self.invalidate_edited_destination();
                     self.start(ui.ctx(), Operation::Save, move |_| {
