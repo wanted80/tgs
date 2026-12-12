@@ -11,7 +11,7 @@ docker build -t tgs-dev:1.100 .devcontainer
 docker run --rm -v "$PWD:/workspace" -w /workspace tgs-dev:1.100 cargo test --workspace --locked --all-targets --all-features
 ```
 
-With rustup, Cargo selects Rust 1.100.0 and the required components from `rust-toolchain.toml`. The container provides the same toolchain.
+With rustup, Cargo selects Rust 1.100.1 and the required components from `rust-toolchain.toml`. The container provides the same toolchain.
 
 ## Where tests belong
 
