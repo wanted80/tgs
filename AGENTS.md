@@ -28,15 +28,20 @@ These instructions apply to the entire repository.
 
 ## Quality gates
 
-Before considering a change complete, run:
+Run the workspace checks in `CONTRIBUTING.md` before considering a change complete. The default workspace member covers only the CLI.
 
-```text
-cargo fmt --check
-cargo check --locked
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-targets --all-features
-cargo build --locked --release
+```sh
+cargo fmt --all --check
+cargo check --workspace --locked --all-targets --all-features
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-targets --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
+cargo build --workspace --locked --release
+cargo publish -p tgs-cli --locked --registry crates-io --dry-run
+cargo audit --file Cargo.lock
 ```
+
+Run `actionlint` after workflow changes.
 
 ## Git
 - Commits should be atomic: include only one coherent change or fix, and do not mix unrelated work.
