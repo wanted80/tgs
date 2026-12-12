@@ -272,3 +272,21 @@ fn setup_rejects_the_reserved_lock_path_before_prompting_or_network() {
     assert!(!path.exists());
     assert!(server.methods.lock().expect("methods").is_empty());
 }
+
+#[test]
+fn setup_explains_storage_before_accepting_an_environment_token() {
+    let dir = Directory::new();
+    let env = environment(&dir.config(), &[("TGS_TOKEN", TOKEN)]);
+    let server = support::server(vec![]);
+    for (args, location) in [
+        (vec!["setup"], "configuration file"),
+        (vec!["setup", "--keyring"], "OS keyring"),
+    ] {
+        let mut terminal = Terminal::new(&["no"]);
+        let error = execute(&args, &env, &mut terminal, &server.base).expect_err("declined");
+        assert_eq!(error.exit_code(), 2);
+        assert!(terminal.text().contains(location));
+        assert!(!terminal.text().contains(TOKEN));
+        assert!(!dir.config().exists());
+    }
+}

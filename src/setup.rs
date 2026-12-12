@@ -50,6 +50,7 @@ pub fn execute(
         crate::config::validate_chat_id(chat)?;
     }
     let existing = initial.profiles.get(&name);
+    let secure = args.keyring || existing.is_some_and(Profile::uses_keyring);
     write_line(
         io,
         &format!("Set up Telegram notifications for profile `{name}`."),
@@ -57,11 +58,12 @@ pub fn execute(
 
     let token = if let Some(token) = environment.get("TGS_TOKEN")? {
         crate::config::validate_token(token)?;
-        if !confirm(
-            io,
-            "Use TGS_TOKEN and save it in the local configuration? [y/N] ",
-            false,
-        )? {
+        let prompt = if secure {
+            "Use TGS_TOKEN and save it in the OS keyring? [y/N] "
+        } else {
+            "Use TGS_TOKEN and save it in the local configuration file? [y/N] "
+        };
+        if !confirm(io, prompt, false)? {
             return canceled();
         }
         token.to_owned()
@@ -107,10 +109,7 @@ pub fn execute(
     if !confirm(io, "Save this bot and destination? [y/N] ", false)? {
         return canceled();
     }
-    let select_default = initial.profiles.is_empty()
-        || initial
-            .selected_name(None)
-            .is_ok_and(|current| current == Some(&name))
+    let select_default = default_for_setup(&initial, &name)
         || confirm(io, "Use this profile by default? [y/N] ", false)?;
 
     save_profile(
@@ -120,7 +119,7 @@ pub fn execute(
         &token,
         &chat,
         select_default,
-        args.keyring,
+        secure,
     )?;
     let mut send_command = "tgs".to_owned();
     if args.config.is_some() {
@@ -209,6 +208,15 @@ impl SetupTest {
     pub fn send(&self, client: &TelegramClient) -> Result<SuccessReport, TgsError> {
         send_test(client, &self.token, &self.profile, &self.chat)
     }
+}
+
+// Only the first profile or the current effective default can be selected
+// automatically. Changing an existing route requires explicit consent.
+fn default_for_setup(initial: &Config, name: &str) -> bool {
+    initial.profiles.is_empty()
+        || initial
+            .selected_name(None)
+            .is_ok_and(|current| current == Some(name))
 }
 
 fn save_profile(
@@ -643,7 +651,7 @@ impl NewProfile {
             &self.name,
             &self.token,
             chat,
-            self.initial.profiles.is_empty(),
+            default_for_setup(&self.initial, &self.name),
             self.secure,
         )?;
         Ok(chat)
