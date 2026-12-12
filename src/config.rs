@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+mod credentials;
 mod storage;
 
 use serde::{Deserialize, Serialize};
@@ -63,7 +64,7 @@ impl Default for Config {
 #[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    /// Telegram bot token. This value must never be displayed.
+    /// Telegram bot token or opaque keyring reference. Never display this value.
     pub token: String,
     /// Optional default chat, group, or channel destination.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -136,7 +137,7 @@ impl Config {
         for (name, profile) in &self.profiles {
             validate_profile_name(name)
                 .map_err(|_| TgsError::config("configuration contains an invalid profile name"))?;
-            if !profile.token.is_empty() {
+            if !profile.token.is_empty() && !profile.uses_keyring() {
                 validate_token(&profile.token).map_err(|_| {
                     TgsError::config(format!(
                         "profile `{name}` contains an invalid Telegram token"
@@ -276,7 +277,7 @@ pub fn set_profile(
         entry.chat_id = Some(value.to_owned());
     }
     config.insert_profile(profile, entry);
-    config.save_if_unchanged(path, &initial)
+    config.save_change(path, &initial, profile, false)
 }
 
 /// Lists saved profiles visible to this environment. An environment-only
@@ -353,7 +354,24 @@ pub fn remove_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
     if config.default_profile.as_deref() == Some(profile) {
         config.default_profile = config.profiles.keys().next().cloned();
     }
-    config.save_if_unchanged(path, &initial)
+    config.save_change(path, &initial, profile, false)
+}
+
+/// Move a saved token to the OS keyring. This never copies environment credentials.
+pub fn secure_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
+    validate_profile_name(profile)?;
+    let initial = Config::load(path)?;
+    let item = initial
+        .profiles
+        .get(profile)
+        .ok_or_else(|| TgsError::config("profile does not exist"))?;
+    if item.token.is_empty() {
+        return Err(TgsError::config("profile has no saved token"));
+    }
+    if item.uses_keyring() {
+        return Ok(());
+    }
+    initial.clone().save_change(path, &initial, profile, true)
 }
 
 /// Resolves an explicit, environment, or native-platform configuration path.

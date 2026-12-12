@@ -107,7 +107,7 @@ pub fn add<T: BotIdentityLookup>(
             chat_id: chat_id.map(str::to_owned).or(preserved_chat_id),
         },
     );
-    config.save_if_unchanged(path, &initial)?;
+    config.save_change(path, &initial, profile, false)?;
     Ok(identity)
 }
 
@@ -146,8 +146,9 @@ pub fn info<T: BotIdentityLookup>(
         .profiles
         .get(profile)
         .ok_or_else(|| TgsError::config(format!("profile `{profile}` does not exist")))?;
-    validate_token(&local.token)?;
-    let identity = transport.get_me(&local.token)?;
+    let token = local.saved_token()?;
+    validate_token(&token)?;
+    let identity = transport.get_me(&token)?;
     Ok(BotInfo {
         profile: profile.to_owned(),
         is_default: config.default_profile.as_deref() == Some(profile),
@@ -180,10 +181,11 @@ pub fn chats<T: BotChatLookup>(
         .profiles
         .get(profile)
         .ok_or_else(|| TgsError::config(format!("profile `{profile}` does not exist")))?;
-    validate_token(&local.token)?;
+    let token = local.saved_token()?;
+    validate_token(&token)?;
     Ok(BotChats {
         profile: profile.to_owned(),
-        chats: transport.recent_chats(&local.token)?,
+        chats: transport.recent_chats(&token)?,
     })
 }
 

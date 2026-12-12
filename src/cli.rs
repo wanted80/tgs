@@ -129,6 +129,11 @@ pub enum ConfigAction {
         /// Existing profile to remove.
         profile: String,
     },
+    /// Move a saved profile token to the OS keyring.
+    Secure {
+        /// Existing profile.
+        profile: String,
+    },
     /// Prints the resolved configuration path.
     Path,
 }
@@ -221,6 +226,8 @@ pub struct SetupArgs {
     pub group: bool,
     /// Render the pairing link as a terminal QR code.
     pub qr: bool,
+    /// Save this token in the OS keyring.
+    pub keyring: bool,
 }
 
 /// Read-only diagnostics for the same credentials used by sends.
@@ -354,6 +361,7 @@ fn parse_onboarding(values: &[String]) -> Result<Command, TgsError> {
                 args.chat_id = Some(next_value(values, &mut index, "--chat-id")?)
             }
             "--group" if setup => args.group = true,
+            "--keyring" if setup => args.keyring = true,
             "--qr" if setup => args.qr = true,
             "--output" if !setup => {
                 output = match next_value(values, &mut index, "--output")?.as_str() {
@@ -435,13 +443,20 @@ fn profile_options(values: &[String]) -> Result<ProfileOptions, TgsError> {
     for profile in &positional {
         crate::config::validate_profile_name(profile)?;
     }
-    Ok(ProfileOptions { config, positional, chat_id, token_stdin })
+    Ok(ProfileOptions {
+        config,
+        positional,
+        chat_id,
+        token_stdin,
+    })
 }
 
 fn one_profile(positional: &[String], command: &str) -> Result<String, TgsError> {
     match positional {
         [name] => Ok(name.clone()),
-        _ => Err(TgsError::usage(format!("{command} requires exactly one profile name"))),
+        _ => Err(TgsError::usage(format!(
+            "{command} requires exactly one profile name"
+        ))),
     }
 }
 
@@ -449,7 +464,12 @@ fn parse_bot(values: &[String]) -> Result<BotArgs, TgsError> {
     let action_name = values
         .first()
         .ok_or_else(|| TgsError::usage("missing bot command; use `tgs --help`"))?;
-    let ProfileOptions { config, positional, chat_id, token_stdin } = profile_options(&values[1..])?;
+    let ProfileOptions {
+        config,
+        positional,
+        chat_id,
+        token_stdin,
+    } = profile_options(&values[1..])?;
     let no_input_flags = |command: &str| -> Result<(), TgsError> {
         if chat_id.is_some() || token_stdin {
             Err(TgsError::usage(format!(
@@ -529,10 +549,17 @@ fn parse_send(values: &[String], explicit: bool) -> Result<SendArgs, TgsError> {
             continue;
         }
         if !options || !value.starts_with('-') || value == "-" {
-            if !explicit && options && positional.is_empty()
-                && matches!(value.as_str(), "bot" | "config" | "setup" | "send" | "status")
+            if !explicit
+                && options
+                && positional.is_empty()
+                && matches!(
+                    value.as_str(),
+                    "bot" | "config" | "setup" | "send" | "status"
+                )
             {
-                return Err(TgsError::usage("put the command before its options, or use --message or -- for literal text"));
+                return Err(TgsError::usage(
+                    "put the command before its options, or use --message or -- for literal text",
+                ));
             }
             positional.push(value.clone());
             index += 1;
@@ -627,7 +654,12 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
     let action_name = values
         .first()
         .ok_or_else(|| TgsError::usage("missing config command; use `tgs --help`"))?;
-    let ProfileOptions { config, positional, chat_id, token_stdin } = profile_options(&values[1..])?;
+    let ProfileOptions {
+        config,
+        positional,
+        chat_id,
+        token_stdin,
+    } = profile_options(&values[1..])?;
     let no_set_flags = || -> Result<(), TgsError> {
         if chat_id.is_some() || token_stdin {
             Err(TgsError::usage(
@@ -680,6 +712,12 @@ fn parse_config(values: &[String]) -> Result<ConfigArgs, TgsError> {
             no_set_flags()?;
             ConfigAction::Remove {
                 profile: one_profile(&positional, "config remove")?,
+            }
+        }
+        "secure" => {
+            no_set_flags()?;
+            ConfigAction::Secure {
+                profile: one_profile(&positional, "config secure")?,
             }
         }
         "path" => {
@@ -918,7 +956,18 @@ mod tests {
                 assert!(matches!(parse(args(&input)), Ok(Command::Send(_))));
             }
         }
-        assert!(parse(args(&["--config", "local", "config", "set", "ops", "--chat-id", "9"])).is_err());
+        assert!(
+            parse(args(&[
+                "--config",
+                "local",
+                "config",
+                "set",
+                "ops",
+                "--chat-id",
+                "9"
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

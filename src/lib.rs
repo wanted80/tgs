@@ -250,13 +250,15 @@ fn connection_state(
         return Ok(ConnectionState::NeedsSetup("no bot configured"));
     };
     let profile = config.profiles.get(name);
-    let Some(token) = env_token
-        .or_else(|| profile.map(|p| p.token.as_str()))
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(ConnectionState::NeedsSetup("selected profile has no token"));
+    let token = match (env_token, profile) {
+        (Some(value), _) => value.to_owned(),
+        (None, Some(profile)) => profile.saved_token()?,
+        _ => String::new(),
     };
-    config::validate_token(token)
+    if token.is_empty() {
+        return Ok(ConnectionState::NeedsSetup("selected profile has no token"));
+    }
+    config::validate_token(&token)
         .map_err(|_| TgsError::config("resolved Telegram token has an invalid format"))?;
     let Some(destination) = destination_override
         .or_else(|| profile.and_then(|p| p.chat_id.as_deref()))
@@ -270,7 +272,7 @@ fn connection_state(
         .map_err(|_| TgsError::config("resolved chat ID has an invalid format"))?;
     Ok(ConnectionState::Ready(Credentials {
         profile: name.to_owned(),
-        token: token.to_owned(),
+        token,
         destination: destination.to_owned(),
         sources: CredentialSources {
             config: config_source,
@@ -287,6 +289,8 @@ fn connection_state(
             },
             token: if env_token.is_some() {
                 "TGS_TOKEN"
+            } else if profile.is_some_and(config::Profile::uses_keyring) {
+                "OS keyring"
             } else {
                 "saved profile"
             },

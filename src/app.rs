@@ -338,6 +338,10 @@ fn execute_config(
             config::remove_profile(&path, &profile)?;
             Ok(format!("removed profile `{profile}`"))
         }
+        ConfigAction::Secure { profile } => {
+            config::secure_profile(&path, &profile)?;
+            Ok(format!("profile `{profile}` uses the OS keyring"))
+        }
         ConfigAction::Path => Ok(path.display().to_string()),
     }
 }

@@ -169,6 +169,7 @@ impl Desktop {
         // Password masking alone leaves plaintext history in the shared egui context.
         password.state.clear_undoer();
         password.state.store(ui.ctx(), token_id());
+        ui.checkbox(&mut self.form.secure, "Store token in the OS keyring");
         ui.hyperlink_to(
             "Get a token with /newbot in BotFather",
             "https://t.me/BotFather",
@@ -198,6 +199,7 @@ impl Desktop {
             let name = self.form.name.clone();
             let token = self.form.token.clone();
             let method = self.form.method;
+            let secure = self.form.secure;
             let chat = self.form.chat.clone();
             self.start(ui.ctx(), Operation::Verify, move |client| {
                 let choice = match method {
@@ -205,7 +207,8 @@ impl Desktop {
                     Method::Group => DestinationChoice::Group,
                     Method::Known => DestinationChoice::Chat(&chat),
                 };
-                let setup = NewProfile::begin(&env, name, token, choice, client)?;
+                let setup =
+                    NewProfile::begin(&env, name, token, choice, client)?.with_keyring(secure);
                 Ok(Event::Setup(Box::new(setup), None))
             });
         }

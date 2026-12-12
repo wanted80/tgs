@@ -1754,3 +1754,41 @@ fn adding_a_second_profile_keeps_unattended_delivery_on_the_original_chat() {
         assert_eq!(sent["chat_id"], "8", "{command}");
     }
 }
+
+#[test]
+fn explicit_environment_credentials_bypass_keyring_lookup() {
+    let dir = Directory::new();
+    let path = dir.config();
+    let reference = format!("keyring:{}", "a".repeat(32));
+    save_profile(&path, "ops", &reference, "7");
+    let server = support::server(vec![("200 OK", SENT)]);
+    execute(
+        &["hello"],
+        &environment(&path, &[("TGS_TOKEN", TOKEN)]),
+        &mut Terminal::new(&[]),
+        &server.base,
+    )
+    .expect("env override");
+    assert_eq!(
+        server.methods.lock().expect("methods").as_slice(),
+        ["sendMessage"]
+    );
+    let mut term = Terminal::new(&[]);
+    execute(
+        &["config", "secure", "ops"],
+        &environment(&path, &[]),
+        &mut term,
+        &server.base,
+    )
+    .expect("already secured");
+    assert!(!term.text().contains(&reference));
+    let mut term = Terminal::new(&[]);
+    let failure = execute(
+        &["setup", "--keyring", "new", "--chat-id", "bad"],
+        &environment(&path, &[]),
+        &mut term,
+        &server.base,
+    )
+    .expect_err("invalid");
+    assert_eq!(failure.exit_code(), 2);
+}

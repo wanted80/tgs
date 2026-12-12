@@ -54,6 +54,7 @@ struct SetupForm {
     name: String,
     token: String,
     method: Method,
+    secure: bool,
     chat: String,
 }
 

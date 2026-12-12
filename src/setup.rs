@@ -67,7 +67,7 @@ pub fn execute(
         token.to_owned()
     } else if let Some(profile) = existing.filter(|profile| !profile.token.is_empty()) {
         if confirm(io, "Reuse this profile's saved bot token? [Y/n] ", true)? {
-            profile.token.clone()
+            profile.saved_token()?
         } else {
             new_token(io)?
         }
@@ -113,7 +113,15 @@ pub fn execute(
             .is_ok_and(|current| current == Some(&name))
         || confirm(io, "Use this profile by default? [y/N] ", false)?;
 
-    save_profile(&path, &initial, &name, &token, &chat, select_default)?;
+    save_profile(
+        &path,
+        &initial,
+        &name,
+        &token,
+        &chat,
+        select_default,
+        args.keyring,
+    )?;
     let mut send_command = "tgs".to_owned();
     if args.config.is_some() {
         send_command.push_str(" --config PATH");
@@ -210,6 +218,7 @@ fn save_profile(
     token: &str,
     chat: &BotChat,
     select_default: bool,
+    secure: bool,
 ) -> Result<(), TgsError> {
     let mut config = initial.clone();
     config.insert_profile(
@@ -222,7 +231,7 @@ fn save_profile(
     if select_default {
         config.default_profile = Some(name.to_owned());
     }
-    config.save_if_unchanged(path, initial)
+    config.save_change(path, initial, name, secure)
 }
 
 fn canceled<T>() -> Result<T, TgsError> {
@@ -433,6 +442,7 @@ pub struct NewProfile {
     token: String,
     bot_name: String,
     step: DestinationStep,
+    secure: bool,
 }
 
 impl NewProfile {
@@ -478,7 +488,14 @@ impl NewProfile {
             token,
             bot_name: identity.display_name,
             step,
+            secure: false,
         })
+    }
+
+    /// Store the token in the OS keyring on confirmation.
+    pub fn with_keyring(mut self, enabled: bool) -> Self {
+        self.secure = enabled;
+        self
     }
 
     /// Verified display name of the bot being connected.
@@ -541,6 +558,7 @@ impl NewProfile {
             &self.token,
             chat,
             self.initial.profiles.is_empty(),
+            self.secure,
         )?;
         Ok(chat)
     }
