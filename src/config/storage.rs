@@ -53,20 +53,20 @@ impl Config {
     /// Atomically replaces the configuration with restrictive permissions where supported.
     /// This is an unconditional replacement. CLI updates use a checked snapshot.
     pub fn save(&self, path: &Path) -> Result<(), TgsError> {
-        self.save_checked(path, None, || Ok(()))
+        self.save_checked(path, None, |_| Ok(()))
     }
 
     // Compare and replace under the same OS lock so two tgs writers cannot both
     // accept a stale snapshot. No lock is held during prompts or network calls.
     pub(crate) fn save_if_unchanged(&self, path: &Path, initial: &Self) -> Result<(), TgsError> {
-        self.save_checked(path, Some(initial), || Ok(()))
+        self.save_checked(path, Some(initial), |_| Ok(()))
     }
 
     pub(super) fn save_checked(
         &self,
         path: &Path,
         initial: Option<&Self>,
-        before_replace: impl FnOnce() -> Result<(), TgsError>,
+        before_replace: impl FnOnce(&Path) -> Result<(), TgsError>,
     ) -> Result<(), TgsError> {
         self.validate_contents()?;
         let target = storage_target(path)?;
@@ -116,7 +116,7 @@ impl Config {
                 error.kind()
             )));
         }
-        if let Err(error) = before_replace() {
+        if let Err(error) = before_replace(path) {
             let _ignored = fs::remove_file(&temporary);
             return Err(error);
         }

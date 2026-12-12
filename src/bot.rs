@@ -146,7 +146,7 @@ pub fn info<T: BotIdentityLookup>(
         .profiles
         .get(profile)
         .ok_or_else(|| TgsError::config(format!("profile `{profile}` does not exist")))?;
-    let token = local.saved_token()?;
+    let token = local.saved_token(path)?;
     validate_token(&token)?;
     let identity = transport.get_me(&token)?;
     Ok(BotInfo {
@@ -181,7 +181,7 @@ pub fn chats<T: BotChatLookup>(
         .profiles
         .get(profile)
         .ok_or_else(|| TgsError::config(format!("profile `{profile}` does not exist")))?;
-    let token = local.saved_token()?;
+    let token = local.saved_token(path)?;
     validate_token(&token)?;
     Ok(BotChats {
         profile: profile.to_owned(),

@@ -149,7 +149,9 @@ For ordinary sends, the first available value in each row wins. Each setting is 
 
 By default, the JSON file contains your token in plain text. tgs creates private files (0600) and directories (0700) on Unix. On Windows, permissions are inherited from the parent directory. Use a private folder, especially with a custom path.
 
-For credential storage, use `tgs setup --keyring`, select **Store token in the OS keyring** on desktop, or move an existing profile with `tgs config secure team`. This uses Secret Service on Linux, Keychain on macOS and Credential Manager on Windows. The JSON file retains a reference and the chat details. Token updates keep this protection. If the keyring is unavailable, unlock it or supply a temporary override. A copied configuration alone cannot restore the credential. Earlier backups may still contain the original token.
+For credential storage, use `tgs setup --keyring`, select **Store token in the OS keyring** on desktop, or move an existing profile with `tgs config secure team`. This uses Secret Service on Linux, Keychain on macOS and Credential Manager on Windows. The JSON file retains a reference and the chat details. Token updates keep this protection. If the keyring is unavailable, unlock it or supply a temporary override. Earlier backups may still contain the original token.
+
+New keyring entries belong to the resolved configuration file path. A symlink to that file works. If you move or copy the file, use `tgs config set PROFILE --config PATH` at the new location to enter the token again at the hidden prompt. Removing or rotating a copied profile leaves the original credential alone. `tgs config secure PROFILE` checks an existing credential and upgrades early, shared references. Older shared entries remain in the keyring because other copies may still need them.
 
 For unattended jobs, supply `TGS_TOKEN` and `TGS_CHAT_ID` through the runner’s secret store or configure the account running the job. A desktop keyring may be unavailable in a background session.
 

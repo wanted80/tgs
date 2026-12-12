@@ -281,14 +281,14 @@ fn connection_state(
         None => environment.get("TGS_CHAT_ID")?,
     };
     let requested = environment.requested_profile(args.profile.as_deref())?;
-    let (config, config_source) =
-        match config::config_location(args.config.as_deref(), environment)? {
-            Some((path, source)) => (Config::load_optional(&path)?, source),
-            None if env_token.is_some() && destination_override.is_some() => {
-                (Config::default(), "none (environment-only)")
-            }
-            None => return Err(config::missing_config_root()),
-        };
+    let location = config::config_location(args.config.as_deref(), environment)?;
+    let (config, config_source) = match &location {
+        Some((path, source)) => (Config::load_optional(path)?, *source),
+        None if env_token.is_some() && destination_override.is_some() => {
+            (Config::default(), "none (environment-only)")
+        }
+        None => return Err(config::missing_config_root()),
+    };
     let Some(name) = config
         .selected_name(requested)?
         .or_else(|| env_token.map(|_| "default"))
@@ -296,9 +296,9 @@ fn connection_state(
         return Ok(ConnectionState::NeedsSetup("no bot configured"));
     };
     let profile = config.profiles.get(name);
-    let token = match (env_token, profile) {
-        (Some(value), _) => value.to_owned(),
-        (None, Some(profile)) => profile.saved_token()?,
+    let token = match (env_token, profile, &location) {
+        (Some(value), _, _) => value.to_owned(),
+        (None, Some(profile), Some((path, _))) => profile.saved_token(path)?,
         _ => String::new(),
     };
     if token.is_empty() {

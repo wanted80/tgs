@@ -492,15 +492,6 @@ fn explicit_environment_credentials_bypass_keyring_lookup() {
         ["sendMessage"]
     );
     let mut term = Terminal::new(&[]);
-    execute(
-        &["config", "secure", "ops"],
-        &environment(&path, &[]),
-        &mut term,
-        &server.base,
-    )
-    .expect("already secured");
-    assert!(!term.text().contains(&reference));
-    let mut term = Terminal::new(&[]);
     let failure = execute(
         &["setup", "--keyring", "new", "--chat-id", "bad"],
         &environment(&path, &[]),

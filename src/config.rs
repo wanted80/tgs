@@ -381,18 +381,7 @@ pub(crate) fn remove_from_snapshot(
 /// Move a saved token to the OS keyring. This never copies environment credentials.
 pub fn secure_profile(path: &Path, profile: &str) -> Result<(), TgsError> {
     validate_profile_name(profile)?;
-    let initial = Config::load(path)?;
-    let item = initial
-        .profiles
-        .get(profile)
-        .ok_or_else(|| TgsError::config("profile does not exist"))?;
-    if item.token.is_empty() {
-        return Err(TgsError::config("profile has no saved token"));
-    }
-    if item.uses_keyring() {
-        return Ok(());
-    }
-    initial.clone().save_change(path, &initial, profile, true)
+    credentials::secure_profile(path, profile)
 }
 
 /// Resolves an explicit, environment, or native-platform configuration path.

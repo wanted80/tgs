@@ -79,7 +79,7 @@ pub(crate) fn execute_with_storage(
         token.to_owned()
     } else if let Some(profile) = existing.filter(|profile| !profile.token.is_empty()) {
         if confirm(io, "Reuse this profile's saved bot token? [Y/n] ", true)? {
-            profile.saved_token()?
+            profile.saved_token(&path)?
         } else {
             new_token(io)?
         }
@@ -506,7 +506,7 @@ impl ProfileEdit {
                 .profiles
                 .get(&self.name)
                 .ok_or_else(|| TgsError::config("profile no longer exists"))?
-                .saved_token()?
+                .saved_token(&self.path)?
         } else {
             replacement
         };
