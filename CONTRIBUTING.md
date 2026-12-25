@@ -7,11 +7,11 @@ Keep changes small, cross-platform, and easy to review. Never use real Telegram 
 Use the pinned container in `.devcontainer` through a compatible editor or run it directly.
 
 ```sh
-docker build -t tgs-dev:1.100.1 .devcontainer
-docker run --rm -v "$PWD:/workspace" -w /workspace tgs-dev:1.100.1 cargo test --workspace --locked --all-targets --all-features
+docker build -t tgs-dev:1.101.0 .devcontainer
+docker run --rm -v "$PWD:/workspace" -w /workspace tgs-dev:1.101.0 cargo test --workspace --locked --all-targets --all-features
 ```
 
-With rustup, Cargo selects Rust 1.100.1 and the required components from `rust-toolchain.toml`. The container provides the same toolchain.
+With rustup, Cargo selects Rust 1.101.0 and the required components from `rust-toolchain.toml`. The container provides the same toolchain.
 
 ## Where tests belong
 
