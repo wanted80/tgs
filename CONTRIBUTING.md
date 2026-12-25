@@ -76,6 +76,8 @@ The Cargo publish dry run builds and verifies the CLI archive. Inspect its conte
 
 CI runs the full stable suite on Linux, macOS, and Windows plus a Rust 1.100 MSRV job. Linux stable also denies rustdoc warnings and validates the crate package. A read-only workflow audits the lockfile on every pull request, on pushes to `main` and weekly. The binary and crates.io workflows each resolve the release tag to a commit and require the audit of that revision to pass. Keep maintenance warnings visible while tracking upstream updates.
 
+On pushes to branches and pull requests the required `macos-latest / Rust stable` check runs on Intel macOS. It also compiles and links the ARM64 tests. Run **CI** manually to execute the suite on Apple Silicon. Tag pushes also run that native suite. Release builds and signing still use native runners for each architecture.
+
 Release Please prepares version and changelog pull requests from Conventional
 Commits. It must use `config-file` and `manifest-file` inputs: adding a
 `release-type` workflow input bypasses the JSON configuration, including the

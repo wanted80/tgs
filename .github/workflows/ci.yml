@@ -3,6 +3,7 @@ name: CI
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -38,7 +39,10 @@ jobs:
         include:
           - os: ubuntu-latest
             rust: "1.100.0"
-    runs-on: ${{ matrix.os }}
+    # Keep the required macos-latest check name. Use native ARM64 for manual runs and tags.
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' && github.event_name != 'workflow_dispatch'
+          && github.ref_type != 'tag' && 'macos-26-intel' || matrix.os }}
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
@@ -52,6 +56,12 @@ jobs:
       - run: cargo check --workspace --locked --all-targets --all-features
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --locked --all-targets --all-features
+      - name: Cross-compile the Apple Silicon CLI and desktop tests
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo test --workspace --locked --all-targets --all-features --target aarch64-apple-darwin --no-run
+          echo 'Tested on Intel and cross-compiled for ARM64. Run **CI** manually to execute the tests on Apple Silicon.' >> "$GITHUB_STEP_SUMMARY"
       - if: matrix.os == 'ubuntu-latest' && matrix.rust == 'stable'
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --locked --no-deps --all-features
       - run: cargo build --workspace --locked --release
