@@ -7,11 +7,11 @@ Keep changes small, cross-platform, and easy to review. Never use real Telegram 
 Use the pinned container in `.devcontainer` through a compatible editor or run it directly.
 
 ```sh
-docker build -t tgs-dev:1.100.1 .devcontainer
-docker run --rm -v "$PWD:/workspace" -w /workspace tgs-dev:1.100.1 cargo test --workspace --locked --all-targets --all-features
+docker build -t tgs-dev:1.101.0 .devcontainer
+docker run --rm -v "$PWD:/workspace" -w /workspace tgs-dev:1.101.0 cargo test --workspace --locked --all-targets --all-features
 ```
 
-With rustup, Cargo selects Rust 1.100.1 and the required components from `rust-toolchain.toml`. The container provides the same toolchain.
+With rustup, Cargo selects Rust 1.101.0 and the required components from `rust-toolchain.toml`. The container provides the same toolchain.
 
 ## Where tests belong
 
@@ -75,6 +75,8 @@ The Cargo publish dry run builds and verifies the CLI archive. Inspect its conte
 - Preserve stable exit-code categories and schema-versioned machine output.
 
 CI runs the full stable suite on Linux, macOS, and Windows plus a Rust 1.100 MSRV job. Linux stable also denies rustdoc warnings and validates the crate package. A read-only workflow audits the lockfile on every pull request, on pushes to `main` and weekly. The binary and crates.io workflows each resolve the release tag to a commit and require the audit of that revision to pass. Keep maintenance warnings visible while tracking upstream updates.
+
+On pushes to branches and pull requests the required `macos-latest / Rust stable` check runs on Intel macOS. It also compiles and links the ARM64 tests. Run **CI** manually to execute the suite on Apple Silicon. Tag pushes also run that native suite. Release builds and signing still use native runners for each architecture.
 
 Release Please prepares version and changelog pull requests from Conventional
 Commits. It must use `config-file` and `manifest-file` inputs: adding a
