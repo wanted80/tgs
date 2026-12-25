@@ -8,7 +8,7 @@ license = "MIT"
 description = "Desktop interface for tgs Telegram notifications"
 
 [dependencies]
-eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 tgs-cli = { path = ".." }
 
 [lints.rust]
